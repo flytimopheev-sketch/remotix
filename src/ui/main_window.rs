@@ -403,6 +403,7 @@ impl MainWindow {
             root_password: profile.root_password.clone(),
             group_id: profile.group_id,
             bastion_profile_id: profile.bastion_profile_id,
+            bastion_ref: None,
             tags: profile.tags.clone(),
             icon: profile.icon.clone(),
             notes: profile.notes.clone(),

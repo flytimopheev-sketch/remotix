@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    glib, Adjustment, Button, DropDown, Entry, Grid, Image, Label, PasswordEntry, SpinButton,
-    StringList, Switch, Window,
+    glib, Adjustment, Button, DropDown, Entry, Grid, Image, Label, PasswordEntry, ScrolledWindow,
+    SpinButton, StringList, Switch, TextView, Window,
 };
 use secrecy::{ExposeSecret, SecretString};
 
@@ -130,6 +130,37 @@ impl ProfileEditor {
         root_password.set_show_peek_icon(true);
         let root_password_row = password_with_generator(&root_password);
 
+        // Keepalive: интервал heartbeat в секундах, 0 — выключен.
+        let keepalive = SpinButton::new(
+            Some(&Adjustment::new(30.0, 0.0, 3600.0, 5.0, 30.0, 0.0)),
+            1.0,
+            0,
+        );
+        keepalive.set_tooltip_text(Some(
+            "Интервал SSH keepalive в секундах. 0 — keepalive выключен.",
+        ));
+        // Автоматическое переподключение после обрыва.
+        let auto_reconnect = Switch::new();
+        auto_reconnect.set_active(true);
+        auto_reconnect
+            .set_tooltip_text(Some("Автоматически восстановить оборвавшуюся SSH-сессию."));
+        // Переадресация портов: по одному правилу на строку.
+        let forwards = TextView::new();
+        forwards.set_wrap_mode(gtk4::WrapMode::WordChar);
+        forwards.set_monospace(true);
+        forwards.set_tooltip_text(Some(
+            "Правила переадресации, по одному на строку:\n\
+             L 8080 127.0.0.1:80 — локальный порт → узел (ssh -L)\n\
+             R 9000 db:5432 — порт на сервере → узел (ssh -R)\n\
+             D 1080 — локальный SOCKS5-прокси (ssh -D)\n\
+             Строку, начинающуюся с #, можно закомментировать.",
+        ));
+        let forwards_scroll = ScrolledWindow::builder()
+            .min_content_height(72)
+            .hexpand(true)
+            .child(&forwards)
+            .build();
+
         // RDP
         let domain = Entry::new();
         domain.set_placeholder_text(Some("Домен (необязательно)"));
@@ -179,6 +210,11 @@ impl ProfileEditor {
                 key_path.set_text(k);
             }
             su_to_root.set_active(p.ssh_options.su_to_root);
+            keepalive.set_value(f64::from(p.ssh_options.keepalive_interval));
+            auto_reconnect.set_active(p.ssh_options.auto_reconnect);
+            forwards
+                .buffer()
+                .set_text(&crate::models::SshForward::render(&p.ssh_options.forwards));
             if let Some(rp) = p.root_password.as_ref() {
                 root_password.set_text(rp.expose_secret());
             }
@@ -257,6 +293,9 @@ impl ProfileEditor {
             &legacy_rdp,
         );
         let cap_bastion = add_field(&extra_grid, 6, "Бастион (SSH):", &bastion);
+        let cap_keepalive = add_field(&extra_grid, 7, "Keepalive (сек):", &keepalive);
+        let cap_reconnect = add_field(&extra_grid, 8, "Авто-переподключение:", &auto_reconnect);
+        let cap_forwards = add_field(&extra_grid, 9, "Переадресация портов:", &forwards_scroll);
 
         name.set_hexpand(true);
         host.set_hexpand(true);
@@ -320,6 +359,9 @@ impl ProfileEditor {
             let resolution = resolution.clone();
             let legacy_rdp = legacy_rdp.clone();
             let bastion = bastion.clone();
+            let keepalive = keepalive.clone();
+            let auto_reconnect = auto_reconnect.clone();
+            let forwards_scroll = forwards_scroll.clone();
             let cap_key = cap_key.clone();
             let cap_su = cap_su.clone();
             let cap_root_pw = cap_root_pw.clone();
@@ -327,6 +369,9 @@ impl ProfileEditor {
             let cap_res = cap_res.clone();
             let cap_legacy = cap_legacy.clone();
             let cap_bastion = cap_bastion.clone();
+            let cap_keepalive = cap_keepalive.clone();
+            let cap_reconnect = cap_reconnect.clone();
+            let cap_forwards = cap_forwards.clone();
             Rc::new(move |protocol_index: u32| {
                 let is_ssh = protocol_index == 0;
                 let is_rdp = protocol_index == 1;
@@ -345,6 +390,12 @@ impl ProfileEditor {
                 cap_legacy.set_visible(is_rdp);
                 bastion.set_visible(is_ssh);
                 cap_bastion.set_visible(is_ssh);
+                keepalive.set_visible(is_ssh);
+                cap_keepalive.set_visible(is_ssh);
+                auto_reconnect.set_visible(is_ssh);
+                cap_reconnect.set_visible(is_ssh);
+                forwards_scroll.set_visible(is_ssh);
+                cap_forwards.set_visible(is_ssh);
             })
         };
 
@@ -391,6 +442,16 @@ impl ProfileEditor {
             let legacy_rdp = legacy_rdp.clone();
             let bastion = bastion.clone();
             let bastion_ids = bastion_ids.clone();
+            let keepalive = keepalive.clone();
+            let auto_reconnect = auto_reconnect.clone();
+            let forwards = forwards.clone();
+            // Опции, которые редактор не показывает (connect_command,
+            // use_agent, su-параметры, задержки reconnect), сохраняются
+            // как есть — иначе правка профиля затёрла бы импорт.
+            let base_options = existing
+                .as_ref()
+                .map(|p| p.ssh_options.clone())
+                .unwrap_or_default();
             let db = state.db.clone();
             let on_saved = Rc::new(on_saved);
 
@@ -458,10 +519,26 @@ impl ProfileEditor {
                     profile.name = profile.host.clone();
                 }
 
-                let options = crate::models::profile::SshOptions {
-                    su_to_root: su_to_root.is_active(),
-                    ..crate::models::profile::SshOptions::default()
-                };
+                let mut options = base_options.clone();
+                options.su_to_root = su_to_root.is_active();
+                options.keepalive_interval = keepalive.value() as u32;
+                options.auto_reconnect = auto_reconnect.is_active();
+                // Правила переадресации редактируются текстом: одна строка —
+                // одно правило. Ошибка в строке останавливает сохранение.
+                let mut parsed_forwards = Vec::new();
+                let buffer = forwards.buffer();
+                let all = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+                for (index, line) in all.lines().enumerate() {
+                    match crate::models::SshForward::parse_line(line) {
+                        Ok(Some(rule)) => parsed_forwards.push(rule),
+                        Ok(None) => {}
+                        Err(e) => {
+                            status.set_text(&format!("Переадресация, строка {}: {e}", index + 1));
+                            return;
+                        }
+                    }
+                }
+                options.forwards = parsed_forwards;
                 profile.ssh_options = options;
                 profile.bastion_profile_id = bastion_profile_id;
 

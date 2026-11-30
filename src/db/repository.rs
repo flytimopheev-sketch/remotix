@@ -870,6 +870,14 @@ impl Database {
 
     // ---------- history ----------
 
+    /// Связывает профиль с профилем-бастионом по id (импорт `ProxyJump`).
+    pub fn set_profile_bastion(&self, id: i64, bastion_id: Option<i64>) -> rusqlite::Result<usize> {
+        self.conn().execute(
+            "UPDATE profiles SET bastion_profile_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![bastion_id, now(), id],
+        )
+    }
+
     /// Удаляет профиль вместе с его историей подключений.
     ///
     /// На `profiles.id` ссылается внешний ключ из `connection_history`, поэтому

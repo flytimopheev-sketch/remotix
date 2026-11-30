@@ -226,6 +226,9 @@ fn show_preview(
         let key = state.unlocked_key();
         let mut added = 0usize;
         let mut errors = Vec::new();
+        // Имя → id среди добавленных сейчас профилей: по нему разрешается
+        // `bastion_ref` (ProxyJump) после вставки всех кандидатов.
+        let mut inserted: Vec<(i64, String, Option<String>)> = Vec::new();
         for candidate in candidates {
             // Группы из источника (CSV «группа») создаются до записи профиля.
             let mut profile = candidate.profile;
@@ -237,9 +240,45 @@ fn show_preview(
                     }
                 }
             }
+            let bastion_ref = profile.bastion_ref.clone();
             match state.db.add_profile(&key, &profile) {
-                Ok(_) => added += 1,
+                Ok(id) => {
+                    added += 1;
+                    inserted.push((id, profile.name.clone(), bastion_ref));
+                }
                 Err(e) => errors.push(format!("{}: {e}", profile.name)),
+            }
+        }
+
+        // Второй проход: связываем профили с бастионами по имени. Бастион
+        // мог быть добавлен позже основного профиля или уже существовать в
+        // базе, поэтому ссылки ставятся после вставки всех кандидатов.
+        let mut name_to_id: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        for (id, name, _) in &inserted {
+            name_to_id.entry(name.clone()).or_insert(*id);
+        }
+        if let Ok(existing) = state.db.list_profiles(&key) {
+            for profile in existing {
+                name_to_id.entry(profile.name.clone()).or_insert(profile.id);
+            }
+        }
+        for (id, name, bastion_ref) in &inserted {
+            let Some(bastion_name) = bastion_ref else {
+                continue;
+            };
+            match name_to_id.get(bastion_name) {
+                Some(bastion_id) if bastion_id != id => {
+                    if let Err(e) = state.db.set_profile_bastion(*id, Some(*bastion_id)) {
+                        errors.push(format!("{name}: не удалось связать с бастионом: {e}"));
+                    }
+                }
+                Some(_) => errors.push(format!(
+                    "{name}: профиль ссылается на самого себя как бастион"
+                )),
+                None => errors.push(format!(
+                    "{name}: профиль-бастион «{bastion_name}» не найден"
+                )),
             }
         }
 
