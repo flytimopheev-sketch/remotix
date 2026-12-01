@@ -301,6 +301,20 @@ fn build_main_window(app: &Application, db: Rc<Database>, mut key: [u8; 32]) {
     }
     actions.add_action(&sftp_action);
 
+    let split_action = gio::SimpleAction::new("split-terminal", None);
+    {
+        let main = main.clone();
+        split_action.connect_activate(move |_, _| main.split_terminal());
+    }
+    actions.add_action(&split_action);
+
+    let unsplit_action = gio::SimpleAction::new("unsplit-terminal", None);
+    {
+        let main = main.clone();
+        unsplit_action.connect_activate(move |_, _| main.unsplit_terminal());
+    }
+    actions.add_action(&unsplit_action);
+
     let lock_action = gio::SimpleAction::new("lock", None);
     {
         let app = app.clone();
@@ -338,6 +352,7 @@ fn build_main_window(app: &Application, db: Rc<Database>, mut key: [u8; 32]) {
     // Горячие клавиши.
     app.set_accels_for_action("win.new-profile", &["<Primary>n"]);
     app.set_accels_for_action("win.focus-search", &["<Primary>f"]);
+    app.set_accels_for_action("win.split-terminal", &["<Primary><Shift>d"]);
     app.set_accels_for_action("win.lock", &["<Primary>l"]);
     app.set_accels_for_action("win.about", &["<Primary>i"]);
     app.set_accels_for_action("win.settings", &["<Primary>comma"]);

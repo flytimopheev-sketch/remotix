@@ -98,6 +98,17 @@ jobs:
           cargo test --offline 2>&1 | tail -25
           EOS
 
+      - name: Живые тесты переадресации SSH
+        run: |
+          bash packaging/ci/el9-chroot.sh sh <<'EOS'
+          cd /root/remotix
+          # L/R/D и SOCKS5 против того же sshd: настоящие каналы
+          # direct-tcpip и удалённый листенер, а не заглушки.
+          REMOTIX_SSH_TEST_USER=tester \
+          REMOTIX_SSH_TEST_PASSWORD=secret \
+          cargo test --offline --bin remotix ssh_forward::live_tests -- --ignored 2>&1 | tail -10
+          EOS
+
       - name: Smoke-тест (приложение должно запускаться)
         run: |
           bash packaging/ci/el9-chroot.sh sh <<'EOS'

@@ -39,6 +39,7 @@ src/
 ├── recording.rs       # запись сессии: typescript + timing (script/scriptreplay)
 ├── protocols/
 │   ├── ssh.rs         # SshConnection: TCP → баннер → kex → auth, known_hosts
+│   ├── ssh_forward.rs # переадресация L/R/D: движок сессии + SOCKS5
 │   ├── rdp.rs         # IronRDP: TLS/NLA/RC4, входной поток, NetworkClient для CredSSP
 │   ├── vnc.rs         # заглушка (VNC 🚧, не подключён к UI)
 │   └── metrics.rs     # разбор /proc + df для панели метрик (чистые функции)
@@ -112,6 +113,12 @@ terminal.rs:  tx_in (Data/Resize/Metrics)  ──▶   recv_timeout → write/re
   Это осознанное решение: libssh2 в разных потоках по одной сессии
   небезопасно без внешней синхронизации.
 - UI-поток не блокируется: `try_recv`/`recv_timeout` в таймерах glib.
+- **Переадресация портов** (`protocols/ssh_forward.rs`) живёт в том же
+  потоке сессии: локальные листенеры принимаются неблокирующе,
+  `channel_direct_tcpip` повторяется при `EAGAIN` (libssh2 хранит открытие
+  канала в состоянии сессии), удалённые листенеры регистрируются
+  `channel_forward_listen`. Пока канал переадресации открывается, канал
+  метрик не создаётся — иначе libssh2 перепутал бы состояние `open_state`.
 - RDP-вкладка устроена так же: поток рендерит в буфер, шлёт кадры в UI.
 - Таймеры «живости» (восстановление состояния, метрики) гасятся по
   `SessionState::Closed/Failed` через флаг `alive: Rc<Cell<bool>>` —
@@ -178,7 +185,8 @@ copy_clipboard/set_font_scale/get_char_*/set_colors). Палитра перед�
   cargo-deny) и job **build-rpm** — окружение AlmaLinux 9 через chroot
   (`packaging/ci/el9-chroot.sh`, без Docker): сборка релиза, тесты против
   локального sshd (127.0.0.1:2222, tester/secret — `el9-chroot.sh sshd start`),
-  smoke-тесты GUI в Xvfb, сборка RPM/SRPM.
+  включая живые тесты переадресации L/R/D и SOCKS5; smoke-тесты GUI в Xvfb,
+  сборка RPM/SRPM.
 - Локальная проверка (Docker, Fedora 37 = платформа-близнец EL9):
   `cargo check --all-targets`, `cargo test`. fmt по всему проекту не
   гонять — историческое форматирование расходится с rustfmt.
@@ -194,7 +202,8 @@ copy_clipboard/set_font_scale/get_char_*/set_colors). Палитра перед�
   TCP-порт на 127.0.0.1: libssh2-обёртка `ssh2` не умеет запускать
   вложенную сессию поверх канала (`set_tcp_stream` требует сокет).
   Порт принимает одно соединение и закрывается; поддерживается один
-  уровень бастиона.
+  уровень бастиона. Переадресация портов — та же сессия вкладки;
+  динамический SOCKS5 работает без аутентификации (только CONNECT).
 - **gettext** нет — строки в коде русские; локализация задумана до
   разрастания UI, дороже потом.
 - **`regex` не используется** — в Cargo.lock его нет, добавлять ради

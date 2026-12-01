@@ -1,5 +1,6 @@
 pub mod metrics;
 pub mod ssh;
+pub mod ssh_forward;
 // RDP через IronRDP — чистый Rust, кроссплатформенный (не требует FreeRDP).
 pub mod rdp;
 // VNC через libvncclient (FFI) — только на Linux.

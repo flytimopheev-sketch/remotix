@@ -89,6 +89,15 @@ struct RestoreTab {
     kind: RestoreKind,
 }
 
+/// Действия разделения панелей для открытой вкладки SSH-терминала.
+#[derive(Clone)]
+struct TerminalSplit {
+    profile: Profile,
+    split: Rc<dyn Fn(&GtkBox) -> bool>,
+    unsplit: Rc<dyn Fn() -> bool>,
+    can_split: Rc<dyn Fn() -> bool>,
+}
+
 /// Главное окно: список подключений, вкладки сессий, строка состояния.
 #[derive(Clone)]
 pub struct MainWindow {
@@ -122,6 +131,8 @@ pub struct MainWindow {
     session_pages: Rc<RefCell<Vec<(String, gtk4::Widget)>>>,
     /// Вкладки, которые нужно открыть при следующем запуске.
     restore_tabs: Rc<RefCell<Vec<RestoreTab>>>,
+    /// Разделение панелей терминалов: название вкладки → действия.
+    terminal_splits: Rc<RefCell<Vec<(String, TerminalSplit)>>>,
 }
 
 impl MainWindow {
@@ -287,6 +298,7 @@ impl MainWindow {
             sessions: Rc::new(RefCell::new(Vec::new())),
             session_pages: Rc::new(RefCell::new(Vec::new())),
             restore_tabs: Rc::new(RefCell::new(Vec::new())),
+            terminal_splits: Rc::new(RefCell::new(Vec::new())),
         };
 
         // ---------------- Обработчики ----------------
@@ -1688,9 +1700,33 @@ impl MainWindow {
             return;
         }
 
+        match self.build_ssh_tab(&profile, &title) {
+            Ok(tab) => {
+                self.terminal_splits.borrow_mut().push((
+                    title.clone(),
+                    TerminalSplit {
+                        profile,
+                        split: tab.split.clone(),
+                        unsplit: tab.unsplit.clone(),
+                        can_split: tab.can_split.clone(),
+                    },
+                ));
+                self.append_session(&title, "utilities-terminal-symbolic", &tab.root);
+                self.track_tab(&title, restore_id, RestoreKind::Ssh);
+                self.set_status(&format!("{title}: подключение…"));
+            }
+            Err(e) => self.set_status(&format!("{title}: {e}")),
+        }
+    }
+
+    /// Создаёт вкладку SSH-терминала, не добавляя её в ноутбук.
+    ///
+    /// Нужна и обычному подключению, и второй панели разделённого
+    /// терминала: обе сессии используют одни настройки и профиль.
+    fn build_ssh_tab(&self, profile: &Profile, title: &str) -> Result<TerminalTab, String> {
         let on_state = {
             let win = self.clone();
-            let title = title.clone();
+            let title = title.to_string();
             let profile_id = profile.id;
             let started = crate::db::repository::now();
             Rc::new(move |state: SessionState| {
@@ -1707,13 +1743,13 @@ impl MainWindow {
         let expect_rules = self.expect_rules();
         let snippets = self.snippets();
 
-        let conn = match self.bastion_for(&profile) {
-            Some(bastion) => SshConnection::with_bastion(profile, bastion),
-            None => SshConnection::new(profile),
+        let conn = match self.bastion_for(profile) {
+            Some(bastion) => SshConnection::with_bastion(profile.clone(), bastion),
+            None => SshConnection::new(profile.clone()),
         };
 
-        match TerminalTab::new_ssh(
-            &title,
+        TerminalTab::new_ssh(
+            title,
             conn,
             on_state,
             font_size,
@@ -1724,14 +1760,79 @@ impl MainWindow {
                 snippets,
                 palette,
             },
-        ) {
+        )
+    }
+
+    /// Разделяет текущую вкладку SSH-терминала на две панели.
+    pub fn split_terminal(&self) {
+        let Some(title) = self.current_page_title() else {
+            self.set_status("Нет активной вкладки");
+            return;
+        };
+        let handles = self
+            .terminal_splits
+            .borrow()
+            .iter()
+            .find(|(name, _)| *name == title)
+            .map(|(_, handles)| handles.clone());
+        let Some(handles) = handles else {
+            self.set_status("Разделить можно только SSH-терминал");
+            return;
+        };
+        // Проверяем до создания второй сессии: иначе при повторном
+        // нажатии открывалось бы лишнее SSH-соединение, которое тут же
+        // отцеплялось.
+        if !(handles.can_split)() {
+            self.set_status(&format!("{title}: панель уже разделена"));
+            return;
+        }
+
+        // Вторая панель — отдельное соединение: переадресации уже подняты
+        // первой сессией, повторно занимать порты нельзя.
+        let mut profile = handles.profile.clone();
+        profile.ssh_options.forwards.clear();
+        match self.build_ssh_tab(&profile, &title) {
             Ok(tab) => {
-                self.append_session(&title, "utilities-terminal-symbolic", &tab.root);
-                self.track_tab(&title, restore_id, RestoreKind::Ssh);
-                self.set_status(&format!("{title}: подключение…"));
+                if (handles.split)(&tab.root) {
+                    self.set_status(&format!("{title}: панель разделена"));
+                } else {
+                    self.set_status(&format!("{title}: панель уже разделена"));
+                }
             }
             Err(e) => self.set_status(&format!("{title}: {e}")),
         }
+    }
+
+    /// Убирает вторую панель текущей вкладки (если она есть).
+    pub fn unsplit_terminal(&self) {
+        let Some(title) = self.current_page_title() else {
+            self.set_status("Нет активной вкладки");
+            return;
+        };
+        let handles = self
+            .terminal_splits
+            .borrow()
+            .iter()
+            .find(|(name, _)| *name == title)
+            .map(|(_, handles)| handles.clone());
+        match handles {
+            Some(handles) if (handles.unsplit)() => {
+                self.set_status(&format!("{title}: разделение убрано"));
+            }
+            Some(_) => self.set_status(&format!("{title}: панель не разделена")),
+            None => self.set_status("Разделение доступно только для SSH-терминала"),
+        }
+    }
+
+    /// Название вкладки, которая сейчас показана в ноутбуке.
+    fn current_page_title(&self) -> Option<String> {
+        let index = self.notebook.current_page()?;
+        let page = self.notebook.nth_page(Some(index))?;
+        self.session_pages
+            .borrow()
+            .iter()
+            .find(|(_, p)| *p == page)
+            .map(|(title, _)| title.clone())
     }
 
     /// Открывает RDP-сессию (просмотрщик удалённого рабочего стола).
@@ -2025,6 +2126,7 @@ impl MainWindow {
             let notebook = self.notebook.clone();
             let page = page.clone();
             let session_pages = self.session_pages.clone();
+            let terminal_splits = self.terminal_splits.clone();
             let win = self.clone();
             let title = title.to_string();
             close.connect_clicked(move |_| {
@@ -2032,6 +2134,9 @@ impl MainWindow {
                     notebook.remove_page(Some(index));
                 }
                 session_pages.borrow_mut().retain(|(_, p)| *p != page);
+                // Действия разделения держат ссылки на виджеты панели —
+                // после закрытия вкладки их нужно отпустить.
+                terminal_splits.borrow_mut().retain(|(t, _)| *t != title);
                 win.untrack_tab(&title);
                 win.update_welcome();
             });
@@ -2258,6 +2363,11 @@ fn build_main_menu() -> gio::Menu {
     services.append(Some("Журнал подключений"), Some("win.history"));
     services.append(Some("SFTP-клиент"), Some("win.sftp"));
     menu.append_section(None, &services);
+
+    let terminal = gio::Menu::new();
+    terminal.append(Some("Разделить терминал"), Some("win.split-terminal"));
+    terminal.append(Some("Убрать разделение"), Some("win.unsplit-terminal"));
+    menu.append_section(None, &terminal);
 
     let app = gio::Menu::new();
     app.append(Some("Параметры…"), Some("win.settings"));

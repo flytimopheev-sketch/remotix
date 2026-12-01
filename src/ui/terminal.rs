@@ -17,7 +17,7 @@ use gtk4::prelude::*;
 use gtk4::{
     pango, Box as GtkBox, Button, CssProvider, DrawingArea, EventControllerKey,
     EventControllerMotion, EventControllerScroll, EventControllerScrollFlags, GestureClick, Label,
-    MenuButton, Popover, PropagationPhase, ScrolledWindow, Stack, TextView,
+    MenuButton, Paned, Popover, PropagationPhase, ScrolledWindow, Stack, TextView,
 };
 use secrecy::ExposeSecret;
 
@@ -92,6 +92,13 @@ struct TerminalModes {
 pub struct TerminalTab {
     pub root: GtkBox,
     pub title: String,
+    /// Вставляет вторую панель терминала (отдельная SSH-сессия того же
+    /// профиля). `false` — панель уже разделена.
+    pub split: Rc<dyn Fn(&GtkBox) -> bool>,
+    /// Убирает вторую панель и возвращает терминал на всё окно.
+    pub unsplit: Rc<dyn Fn() -> bool>,
+    /// `false`, если панель уже разделена: вторую панель добавлять нельзя.
+    pub can_split: Rc<dyn Fn() -> bool>,
 }
 
 /// Дополнительные данные сессии, которые не являются её параметрами
@@ -107,6 +114,8 @@ enum ToThread {
     Resize(u32, u32),
     /// Снять показатели хоста (вызывается таймером раз в N секунд).
     Metrics,
+    /// Вкладка закрыта: сессию нужно завершить, а не переподключать.
+    Close,
 }
 
 enum ToUi {
@@ -115,6 +124,16 @@ enum ToUi {
     /// Показатели хоста: None — опрос не удался.
     Metrics(crate::protocols::metrics::HostMetrics),
     MetricsFailed,
+}
+
+/// Чем закончилась текущая SSH-сессия.
+enum SessionEnd {
+    /// Штатное закрытие: `exit` или EOF канала. Переподключение не нужно.
+    Closed,
+    /// Ошибка связи: сессию имеет смысл восстановить.
+    Failed(String),
+    /// Вкладка закрыта пользователем.
+    UserClosed,
 }
 
 /// Динамическая (во время выполнения) загрузка VTE для GTK4.
@@ -1292,7 +1311,7 @@ impl TerminalTab {
 
         // Поток: подключение, shell/su → root, неблокирующий цикл обмена.
         std::thread::spawn(move || {
-            use std::io::Write;
+            use std::io::{Read, Write};
 
             let mut conn = conn;
             let verifier = move |prompt: &HostKeyPrompt| {
@@ -1301,58 +1320,18 @@ impl TerminalTab {
                         .recv_timeout(Duration::from_secs(300))
                         .unwrap_or(false)
             };
-            let host_key = HostKeyConfig {
-                accept_new: false,
-                verifier: Some(&verifier),
-                ..Default::default()
-            };
-            if let Err(e) = conn.connect_with(&host_key) {
-                let _ = tx_out.send(ToUi::State(crate::ui::SessionState::Failed(e)));
-                return;
-            }
-            let Some(mut session) = conn.take_session() else {
-                let _ = tx_out.send(ToUi::State(crate::ui::SessionState::Failed(
-                    "сессия потеряна".into(),
-                )));
-                return;
-            };
-            session.set_blocking(true);
-            let su = conn.profile.ssh_options.su_to_root && conn.profile.root_password.is_some();
-            use std::io::Read;
-            let open = (|| -> Result<ssh2::Channel, String> {
-                let mut ch = session.channel_session().map_err(|e| e.to_string())?;
-                ch.request_pty("xterm", None, None)
-                    .map_err(|e| e.to_string())?;
-                if su {
-                    ch.exec("su -").map_err(|e| e.to_string())?;
-                    wait_password(
-                        &mut ch,
-                        &mut session,
-                        conn.profile
-                            .root_password
-                            .as_ref()
-                            .map(|p| p.expose_secret())
-                            .unwrap_or_default(),
-                    )?;
-                } else {
-                    ch.shell().map_err(|e| e.to_string())?;
-                }
-                Ok(ch)
-            })();
-            let mut ch = match open {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx_out.send(ToUi::State(crate::ui::SessionState::Failed(e)));
-                    return;
-                }
-            };
 
-            // Канал открыт — сессия работает.
-            let _ = tx_out.send(ToUi::State(crate::ui::SessionState::Connected));
+            let auto_reconnect = conn.profile.ssh_options.auto_reconnect;
+            let reconnect_delay = conn.profile.ssh_options.reconnect_delay;
+            let max_reconnects = conn.profile.ssh_options.reconnect_attempts;
+            let keepalive_secs = conn.profile.ssh_options.keepalive_interval;
+            // Список правил неизменен на время жизни вкладки.
+            let forwards = conn.profile.ssh_options.forwards.clone();
 
             // Запись сессии (включается в настройках). Ошибки записи диска
             // не должны прерывать работу терминала — они фиксируются в
-            // журнале, сессия продолжается.
+            // журнале, сессия продолжается. Одна запись на вкладку, даже
+            // если соединение переподнималось.
             let command = match conn.profile.username.as_deref() {
                 Some(u) if !u.trim().is_empty() => format!("ssh {u}@{}", conn.profile.host),
                 _ => format!("ssh {}", conn.profile.host),
@@ -1371,90 +1350,247 @@ impl TerminalTab {
             } else {
                 None
             };
-            // Код выхода для итоговой строки записи (1 — сессия оборвалась
-            // ошибкой, 0 — штатное закрытие).
-            let mut failed = false;
 
             // Expect-правила: автоответы на промпты. Строки ответов живут
             // в SecretString и открываются только в момент отправки.
             let mut expect = crate::expect::ExpectEngine::new(expect_rules);
 
-            session.set_blocking(false);
-            let mut buf = [0u8; 8192];
-            let mut last_keepalive = std::time::Instant::now();
-            // Счётчики для дельт CPU/сети (см. protocols::metrics::sample).
-            let mut prev_counters: Option<crate::protocols::metrics::Counters> = None;
-            let mut last_counters_at: Option<std::time::Instant> = None;
-            loop {
-                // В неблокирующем режиме libssh2 не шлёт keepalive сам:
-                // раз в 5 секунд проверяем, не пора ли отправить пустой пакет
-                // (интервал задан в connect_with — 30 секунд).
-                if last_keepalive.elapsed() >= Duration::from_secs(5) {
-                    let _ = session.keepalive_send();
-                    last_keepalive = std::time::Instant::now();
-                }
-                match ch.read(&mut buf) {
-                    Ok(0) => {
-                        let _ = tx_out.send(ToUi::State(crate::ui::SessionState::Closed));
+            // Код выхода для итоговой строки записи (1 — сессия оборвалась
+            // ошибкой, 0 — штатное закрытие).
+            let mut failed = false;
+            let mut ever_connected = false;
+            let mut reconnects: u32 = 0;
+
+            'session: loop {
+                // --- Подключение и аутентификация ---
+                // При переподключении ключ хоста уже известен, поэтому
+                // диалог не появится; verifier нужен для первого входа.
+                let host_key = HostKeyConfig {
+                    accept_new: false,
+                    verifier: Some(&verifier),
+                    ..Default::default()
+                };
+                let setup = conn.connect_with(&host_key).and_then(|()| {
+                    conn.take_session()
+                        .ok_or_else(|| "сессия потеряна".to_string())
+                });
+                let mut session = match setup {
+                    Ok(session) => session,
+                    Err(e) => {
+                        if ever_connected
+                            && auto_reconnect
+                            && wait_before_reconnect(
+                                &tx_out,
+                                &e,
+                                &mut reconnects,
+                                max_reconnects,
+                                reconnect_delay,
+                            )
+                        {
+                            continue 'session;
+                        }
+                        let _ = tx_out.send(ToUi::State(crate::ui::SessionState::Failed(e)));
                         break;
                     }
-                    Ok(n) => {
-                        if let Some(r) = recording.as_mut() {
-                            let _ = r.write_out(&buf[..n]);
+                };
+
+                session.set_blocking(true);
+                let su =
+                    conn.profile.ssh_options.su_to_root && conn.profile.root_password.is_some();
+                let open = (|| -> Result<ssh2::Channel, String> {
+                    let mut ch = session.channel_session().map_err(|e| e.to_string())?;
+                    ch.request_pty("xterm", None, None)
+                        .map_err(|e| e.to_string())?;
+                    if su {
+                        ch.exec("su -").map_err(|e| e.to_string())?;
+                        wait_password(
+                            &mut ch,
+                            &mut session,
+                            conn.profile
+                                .root_password
+                                .as_ref()
+                                .map(|p| p.expose_secret())
+                                .unwrap_or_default(),
+                        )?;
+                    } else {
+                        ch.shell().map_err(|e| e.to_string())?;
+                    }
+                    Ok(ch)
+                })();
+                let mut ch = match open {
+                    Ok(ch) => ch,
+                    Err(e) => {
+                        let _ = session.disconnect(None, "канал не открыт", None);
+                        if ever_connected
+                            && auto_reconnect
+                            && wait_before_reconnect(
+                                &tx_out,
+                                &e,
+                                &mut reconnects,
+                                max_reconnects,
+                                reconnect_delay,
+                            )
+                        {
+                            continue 'session;
                         }
-                        for bytes in expect.on_output(&buf[..n]) {
-                            let _ = ch.write_all(&bytes);
+                        let _ = tx_out.send(ToUi::State(crate::ui::SessionState::Failed(e)));
+                        break;
+                    }
+                };
+
+                // Канал открыт — сессия работает.
+                ever_connected = true;
+                reconnects = 0;
+                failed = false;
+                let _ = tx_out.send(ToUi::State(crate::ui::SessionState::Connected));
+
+                // Переадресация портов: удалённые листенеры регистрируются,
+                // пока сессия блокирующая (нужен обмен с сервером).
+                let mut engine = if forwards.iter().any(|f| f.enabled) {
+                    let (engine, notes) =
+                        crate::protocols::ssh_forward::ForwardEngine::start(&session, &forwards);
+                    for note in notes {
+                        let _ = tx_out
+                            .send(ToUi::Out(format!("\r\n[remotix] {note}\r\n").into_bytes()));
+                    }
+                    Some(engine)
+                } else {
+                    None
+                };
+
+                session.set_blocking(false);
+                let mut buf = [0u8; 8192];
+                let mut last_keepalive = std::time::Instant::now();
+                // Счётчики для дельт CPU/сети (см. protocols::metrics::sample).
+                let mut prev_counters: Option<crate::protocols::metrics::Counters> = None;
+                let mut last_counters_at: Option<std::time::Instant> = None;
+                let end;
+                loop {
+                    // В неблокирующем режиме libssh2 не шлёт keepalive сам:
+                    // проверяем, не пора ли отправить пустой пакет (интервал
+                    // задаётся в профиле; 0 отключает проверку).
+                    if keepalive_secs > 0
+                        && last_keepalive.elapsed()
+                            >= Duration::from_secs(u64::from(keepalive_secs))
+                    {
+                        let _ = session.keepalive_send();
+                        last_keepalive = std::time::Instant::now();
+                    }
+                    if let Some(engine) = engine.as_mut() {
+                        engine.poll(&session);
+                    }
+                    match ch.read(&mut buf) {
+                        Ok(0) => {
+                            end = SessionEnd::Closed;
+                            break;
                         }
-                        if tx_out.send(ToUi::Out(buf[..n].to_vec())).is_err() {
+                        Ok(n) => {
+                            if let Some(r) = recording.as_mut() {
+                                let _ = r.write_out(&buf[..n]);
+                            }
+                            for bytes in expect.on_output(&buf[..n]) {
+                                let _ = ch.write_all(&bytes);
+                            }
+                            if tx_out.send(ToUi::Out(buf[..n].to_vec())).is_err() {
+                                end = SessionEnd::UserClosed;
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) => {
+                            end = SessionEnd::Failed(e.to_string());
                             break;
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) => {
-                        failed = true;
-                        let _ = tx_out
-                            .send(ToUi::State(crate::ui::SessionState::Failed(e.to_string())));
+                    match rx_in.recv_timeout(Duration::from_millis(PROMPT_MS)) {
+                        Ok(ToThread::Data(d)) => {
+                            let _ = ch.write_all(&d);
+                        }
+                        Ok(ToThread::Resize(c, r)) => {
+                            let _ = ch.request_pty_size(c, r, None, None);
+                        }
+                        Ok(ToThread::Close) => {
+                            // Вкладка закрыта в главном потоке.
+                            end = SessionEnd::UserClosed;
+                            break;
+                        }
+                        Ok(ToThread::Metrics) => {
+                            // Второй exec-канал в той же сессии; чтение
+                            // неблокирующее, с дедлайном — поток не замирает.
+                            // Пока переадресация открывает свой канал,
+                            // libssh2 занят состоянием open_state — метрики
+                            // пропускаем до следующего тика.
+                            if engine
+                                .as_ref()
+                                .is_some_and(|engine| engine.has_pending_open())
+                            {
+                                continue;
+                            }
+                            let elapsed = last_counters_at
+                                .map(|t| t.elapsed())
+                                .unwrap_or(Duration::ZERO);
+                            match collect_metrics(&session, prev_counters, elapsed) {
+                                Ok(s) => {
+                                    if tx_out.send(ToUi::Metrics(s.metrics)).is_err() {
+                                        end = SessionEnd::UserClosed;
+                                        break;
+                                    }
+                                    prev_counters = Some(s.counters);
+                                    last_counters_at = Some(std::time::Instant::now());
+                                }
+                                Err(_) => {
+                                    let _ = tx_out.send(ToUi::MetricsFailed);
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            // Вкладка закрыта: переподключаться некуда.
+                            end = SessionEnd::UserClosed;
+                            break;
+                        }
+                    }
+                    if ch.eof() {
+                        end = SessionEnd::Closed;
                         break;
                     }
                 }
-                match rx_in.recv_timeout(Duration::from_millis(PROMPT_MS)) {
-                    Ok(ToThread::Data(d)) => {
-                        let _ = ch.write_all(&d);
+
+                drop(engine);
+                let _ = session.disconnect(None, "сессия завершена", None);
+                match end {
+                    SessionEnd::UserClosed => break,
+                    SessionEnd::Closed => {
+                        let _ = tx_out.send(ToUi::State(crate::ui::SessionState::Closed));
+                        break;
                     }
-                    Ok(ToThread::Resize(c, r)) => {
-                        let _ = ch.request_pty_size(c, r, None, None);
-                    }
-                    Ok(ToThread::Metrics) => {
-                        // Второй exec-канал в той же сессии; чтение
-                        // неблокирующее, с дедлайном — поток не замирает.
-                        let elapsed = last_counters_at
-                            .map(|t| t.elapsed())
-                            .unwrap_or(Duration::ZERO);
-                        match collect_metrics(&session, prev_counters, elapsed) {
-                            Ok(s) => {
-                                if tx_out.send(ToUi::Metrics(s.metrics)).is_err() {
-                                    break;
-                                }
-                                prev_counters = Some(s.counters);
-                                last_counters_at = Some(std::time::Instant::now());
-                            }
-                            Err(_) => {
-                                let _ = tx_out.send(ToUi::MetricsFailed);
-                            }
+                    SessionEnd::Failed(e) => {
+                        failed = true;
+                        if auto_reconnect
+                            && wait_before_reconnect(
+                                &tx_out,
+                                &e,
+                                &mut reconnects,
+                                max_reconnects,
+                                reconnect_delay,
+                            )
+                        {
+                            // Ввод, набранный в оборвавшуюся сессию, не
+                            // переносим в новую.
+                            while rx_in.try_recv().is_ok() {}
+                            let _ = tx_out.send(ToUi::State(crate::ui::SessionState::Connecting));
+                            continue 'session;
                         }
+                        let _ = tx_out.send(ToUi::State(crate::ui::SessionState::Failed(e)));
+                        break;
                     }
-                    Err(_) => {}
-                }
-                if ch.eof() {
-                    let _ = tx_out.send(ToUi::State(crate::ui::SessionState::Closed));
-                    break;
                 }
             }
-            // Финализация записи (typescript + timing) до разрыва сессии.
+
+            // Финализация записи (typescript + timing).
             if let Some(r) = recording.take() {
                 let _ = r.finish(if failed { 1 } else { 0 });
             }
-            let _ = session.disconnect(None, "закрыто пользователем", None);
         });
 
         // Опрос вывода канала (главный поток) → кормим терминал.
@@ -1471,7 +1607,26 @@ impl TerminalTab {
         let metrics_ok = Rc::new(Cell::new(true));
         let metrics_ok_out = metrics_ok.clone();
         let mut metrics_fails: u32 = 0;
+        // Ссылка на корень вкладки: если виджет уничтожен или откреплён от
+        // окна (вкладку закрыли), опрос прекращается, а поток сессии получает
+        // ToThread::Close. Иначе автопереподключение работало бы в закрытую
+        // вкладку.
+        let root_weak = root.downgrade();
+        let mut ticks: u32 = 0;
         glib::timeout_add_local(Duration::from_millis(PROMPT_MS), move || {
+            // Первый десяток тиков не проверяем: вкладку прикрепляют к
+            // ноутбуку сразу после создания, но не в этом же вызове стека.
+            ticks = ticks.saturating_add(1);
+            if ticks > 10 {
+                let attached = root_weak
+                    .upgrade()
+                    .is_some_and(|widget| widget.root().is_some());
+                if !attached {
+                    let _ = tx_responses.send(ToThread::Close);
+                    alive_out.set(false);
+                    return glib::ControlFlow::Break;
+                }
+            }
             loop {
                 match rx_out.try_recv() {
                     Ok(ToUi::Out(data)) => {
@@ -1572,11 +1727,95 @@ impl TerminalTab {
         // уже прикреплён к окну, иначе клавиатура не работает до клика.
         let term_focus = term.clone();
         glib::idle_add_local_once(move || term_focus.focus());
+
+        // Разделение панели: второй терминал (отдельная SSH-сессия того же
+        // профиля) ставится рядом в GtkPaned. Обратное действие возвращает
+        // одну панель; отцепленный терминал завершает свою сессию по
+        // откреплению корня (см. проверку в таймере вывода).
+        let split_paned: Rc<RefCell<Option<Paned>>> = Rc::new(RefCell::new(None));
+        let split = {
+            let root = root.clone();
+            let scroll = scroll.clone();
+            let metrics_box = metrics_box.clone();
+            let split_paned = split_paned.clone();
+            Rc::new(move |other: &GtkBox| -> bool {
+                if split_paned.borrow().is_some() {
+                    return false;
+                }
+                let paned = Paned::new(gtk4::Orientation::Horizontal);
+                paned.set_wide_handle(true);
+                paned.set_resize_start_child(true);
+                paned.set_resize_end_child(true);
+                root.remove(&scroll);
+                paned.set_start_child(Some(&scroll));
+                paned.set_end_child(Some(other));
+                root.insert_child_after(&paned, Some(&metrics_box));
+                *split_paned.borrow_mut() = Some(paned);
+                true
+            })
+        };
+        let unsplit = {
+            let root = root.clone();
+            let scroll = scroll.clone();
+            let metrics_box = metrics_box.clone();
+            let split_paned = split_paned.clone();
+            Rc::new(move || -> bool {
+                let Some(paned) = split_paned.borrow_mut().take() else {
+                    return false;
+                };
+                paned.set_end_child(None::<&gtk4::Widget>);
+                paned.set_start_child(None::<&gtk4::Widget>);
+                root.remove(&paned);
+                root.insert_child_after(&scroll, Some(&metrics_box));
+                true
+            })
+        };
+        let can_split = {
+            let split_paned = split_paned.clone();
+            Rc::new(move || split_paned.borrow().is_none())
+        };
         Ok(Self {
             root,
             title: title.to_string(),
+            split,
+            unsplit,
+            can_split,
         })
     }
+}
+
+/// Сообщает о разрыве и ждёт перед повторным подключением.
+///
+/// `attempts` увеличивается только при реальной попытке. Возвращает `false`,
+/// когда лимит попыток исчерпан (`0` — без ограничения).
+fn wait_before_reconnect(
+    tx: &Sender<ToUi>,
+    error: &str,
+    attempts: &mut u32,
+    max_attempts: u32,
+    delay_secs: u32,
+) -> bool {
+    if max_attempts != 0 && *attempts >= max_attempts {
+        return false;
+    }
+    *attempts += 1;
+    let delay = delay_secs.max(1);
+    let total = if max_attempts == 0 {
+        "∞".to_string()
+    } else {
+        max_attempts.to_string()
+    };
+    let _ = tx.send(ToUi::Out(
+        format!(
+            "\r\n[remotix] {error}\r\n[remotix] переподключение через {delay} с (попытка {} из {total})\r\n",
+            *attempts
+        )
+        .into_bytes(),
+    ));
+    std::thread::sleep(Duration::from_secs(u64::from(delay)));
+    // Вкладку могли закрыть во время паузы: пустое сообщение — проверка,
+    // что приёмник ещё жив (таймер UI отпускает его при закрытии).
+    tx.send(ToUi::Out(Vec::new())).is_ok()
 }
 
 /// Управляющий байт для Ctrl+символ.

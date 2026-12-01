@@ -68,6 +68,15 @@ ignore = [
     # libz-sys >= 1.1.33 требует перевендоривания vendor.tar.zst — вернуть
     # к обновлению зависимостей отдельной задачей.
     { id = "RUSTSEC-2026-0544", reason = "zlib gz_vacate при неблокирующем gzwrite; Remotix gzip не пишет, путь недостижим, см. комментарий выше" },
+    # RUSTSEC-2026-0620 (curve25519-dalek): ошибка AVX-512 backend при
+    # scalar multiplication. Проявляется только при сборке с
+    # `--cfg curve25519_dalek_backend="unstable_avx512"` (nightly) или
+    # `target_feature=+avx512*` / `-C target-cpu=native` на AVX-512 CPU.
+    # Remotix собирается стабильным rustc без этих флагов (EL9, generic
+    # x86-64), поэтому используется serial/simd-бэкенд. Патч — 5.1.0, но
+    # picky 7.0.0-rc.25 жёстко пинует `=5.0.0-rc.1`; обновление требует
+    # нового picky/sspi и перевендоривания — вернуться к обновлению.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend не включается в стабильной сборке EL9; picky пинует =5.0.0-rc.1, см. комментарий выше" },
 ]
 
 [bans]

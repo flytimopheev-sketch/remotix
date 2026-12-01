@@ -23,7 +23,16 @@ cargo test                # тесты
 cargo build --release     # сборка release-версии
 ```
 
-Пожалуйста, убедитесь, что все три команды проходят без ошибок и предупреждений.
+Пожалуйста, убедитесь, что все команды проходят без ошибок и предупреждений.
+
+Живые проверки переадресации SSH (L/R/D и SOCKS5) требуют запущенного sshd.
+Параметры задаются переменными `REMOTIX_SSH_TEST_*` (описаны в
+`src/protocols/ssh_forward.rs`), запуск:
+
+```bash
+REMOTIX_SSH_TEST_USER=tunnel REMOTIX_SSH_TEST_PASSWORD=secret \
+  cargo test --bin remotix ssh_forward::live_tests -- --ignored
+```
 
 ## Стиль кода
 

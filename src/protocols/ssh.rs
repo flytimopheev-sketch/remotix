@@ -23,10 +23,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// молчит, не должен держать вкладку в состоянии «подключение…» вечно.
 const HANDSHAKE_TIMEOUT_MS: u32 = 30_000;
 
-/// Интервал SSH keepalive. NAT/Firewall часто забывают неактивные сессии;
-/// пустой пакет раз в 30 секунд не даёт им «умереть молча».
-const KEEPALIVE_INTERVAL_SECS: u32 = 30;
-
 /// Описание неизвестного ключа хоста, которое показывается пользователю.
 #[derive(Clone, Debug)]
 pub struct HostKeyPrompt {
@@ -281,7 +277,10 @@ fn handshake_and_auth(
     // Блокирующие операции после входа не должны иметь 30-секундный лимит:
     // он нужен только для рукопожатия/аутентификации.
     session.set_timeout(0);
-    session.set_keepalive(true, KEEPALIVE_INTERVAL_SECS);
+    // Интервал keepalive задаётся профилем; 0 отключает проверку.
+    if profile.ssh_options.keepalive_interval > 0 {
+        session.set_keepalive(true, profile.ssh_options.keepalive_interval);
+    }
     Ok(session)
 }
 
