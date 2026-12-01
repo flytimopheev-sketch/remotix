@@ -4,7 +4,7 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 проект следует [Semantic Versioning](https://semver.org/lang/ru/).
 
-## [Не выпущено]
+## [1.10.0] - 2026-12-01
 
 ### Исправлено
 

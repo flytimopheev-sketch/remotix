@@ -1,5 +1,5 @@
 Name:           remotix
-Version:        1.9.3
+Version:        1.10.0
 Release:        1%{?dist}
 Summary:        Клиент удалённого доступа (RDP/SSH) для РЕД ОС
 License:        MIT
@@ -67,6 +67,13 @@ install -Dm644 LICENSE %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
 %{_datadir}/metainfo/remotix.metainfo.xml
 
 %changelog
+* Tue Dec 01 2026 Remotix Team <flytimopheev@gmail.com> - 1.10.0
+- SSH: переадресация портов L/R/D и SOCKS5-прокси из профиля
+- SSH: импорт ~/.ssh/config с ProxyJump, ServerAliveInterval и форвардами
+- SSH: автопереподключение после обрыва и keepalive
+- SSH: разделение терминала на две панели (Ctrl+Shift+D)
+- RDP: мышь, колесо и автологин для xrdp/РЕД ОС; подсказка про RC4
+- SFTP: вход по ключу/агенту/паролю и корректная ошибка подключения
 * Fri Nov 21 2026 Remotix Team <flytimopheev@gmail.com> - 1.9.3
 - RDP: включён программный рендеринг курсора — указатель удалённой сессии
   рисуется библиотекой в кадровый буфер и виден всегда (1.9.2 держал
