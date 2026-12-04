@@ -1,6 +1,6 @@
 [package]
 name = "remotix"
-version = "1.10.0"
+version = "1.11.0"
 edition = "2021"
 # MSRV: slice::as_chunks (1.88), u64::is_multiple_of (1.87).
 rust-version = "1.88"
@@ -51,6 +51,12 @@ ironrdp-echo = "0.4.0"
 ironrdp-svc = "0.8.0"
 # AsAny для собственного CLIPRDR-канала; крейт уже в vendor/.
 ironrdp-core = "0.2.1"
+# RDPDR (перенаправление дисков/принтеров) и RDPSND — спутник канала
+# rdpdr, без которого Windows не присылает IRP. Исходники IronRDP
+# 0.7.0/0.9.0 лежат в third_party/: upstream требует Rust 1.89, проекту
+# достаточно 1.88, а версии PDU/SVC совпадают с уже вендоренными.
+ironrdp-rdpdr = { version = "0.7.0", path = "third_party/ironrdp-rdpdr" }
+ironrdp-rdpsnd = { version = "0.9.0", path = "third_party/ironrdp-rdpsnd" }
 # TLS для RDP (rustls + ring — чистый Rust, без openssl для RDP-канала)
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12", "ring"] }
 x509-cert = { version = "0.2", default-features = false, features = ["std"] }

@@ -257,6 +257,32 @@ pub fn rdp_error(message: &str) {
     rdp(Level::Error, message);
 }
 
+/// Ставит обработчик паники, который пишет место и причину в журнал RDP.
+///
+/// Без этого паника в фоновом потоке RDP/SFTP оставляла только строку
+/// `thread '...' panicked at ...` в stderr, а пользователь видел «сессия
+/// закрыта». Обработчик не заменяет стандартный: после записи вызывается
+/// прежний хук, поэтому backtrace при `RUST_BACKTRACE=1` сохраняется.
+pub fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("неизвестная причина");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "неизвестное место".to_string());
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("без имени");
+        rdp_error(&format!("паника в потоке «{name}» ({location}): {payload}"));
+        previous(info);
+    }));
+}
+
 /// Заменяет блоки PEM-ключей целиком, не оставляя даже строк тела.
 fn redact_private_key_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

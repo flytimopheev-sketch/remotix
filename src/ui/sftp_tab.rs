@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4::{glib, Box as GtkBox, Label, ListBox, ListBoxRow, Paned, ScrolledWindow};
@@ -56,8 +56,37 @@ enum ClipItem {
 enum ToUi {
     /// Список удалённого каталога и его путь.
     Remote(Vec<Entry>, String),
+    /// Прогресс передачи: имя объекта, передано байт, всего байт.
+    Progress {
+        name: String,
+        done: u64,
+        total: u64,
+    },
     Status(String),
     Error(String),
+}
+
+/// Отправляет прогресс в UI не чаще 10 раз в секунду.
+///
+/// Файл передаётся блоками по 64 КиБ: для гигабайта это тысячи событий,
+/// которые перегружают основной поток GTK. Последний блок отправляется
+/// всегда, чтобы полоса дошла до 100%.
+fn send_progress(
+    tx: &mpsc::Sender<ToUi>,
+    name: &str,
+    done: u64,
+    total: u64,
+    last: &mut Option<Instant>,
+) {
+    let finished = total > 0 && done >= total;
+    if finished || last.is_none_or(|sent| sent.elapsed() >= Duration::from_millis(100)) {
+        let _ = tx.send(ToUi::Progress {
+            name: name.to_string(),
+            done,
+            total,
+        });
+        *last = Some(Instant::now());
+    }
 }
 
 /// Выполняет команду файлового менеджера в потоке SFTP.
@@ -65,6 +94,7 @@ fn run_sftp_command(
     panel: &mut SftpPanel,
     local_dir: &Mutex<std::path::PathBuf>,
     cmd: ToSftp,
+    tx_ui: &mpsc::Sender<ToUi>,
 ) -> Result<String, String> {
     match cmd {
         ToSftp::Refresh => Ok(String::new()),
@@ -72,14 +102,20 @@ fn run_sftp_command(
         ToSftp::CdUp => panel.cd_up().map(|_| String::new()),
         ToSftp::Upload(name) => {
             let from = local_dir.lock().unwrap().join(&name);
+            let mut last = None;
             panel
-                .upload(&from, &name)
+                .upload_with_progress(&from, &name, &mut |done, total| {
+                    send_progress(tx_ui, &name, done, total, &mut last);
+                })
                 .map(|_| format!("Файл {name} загружен на сервер"))
         }
         ToSftp::Download(name) => {
             let to = local_dir.lock().unwrap().join(&name);
+            let mut last = None;
             panel
-                .download(&name, &to)
+                .download_with_progress(&name, &to, &mut |done, total| {
+                    send_progress(tx_ui, &name, done, total, &mut last);
+                })
                 .map(|_| format!("Файл {name} скачан"))
         }
         ToSftp::Mkdir(name) => panel.mkdir(&name).map(|_| format!("Каталог {name} создан")),
@@ -87,9 +123,14 @@ fn run_sftp_command(
         ToSftp::Rename(from, to) => panel
             .rename(&from, &to)
             .map(|_| format!("Переименовано в {to}")),
-        ToSftp::CopyRemote(from, to) => panel
-            .copy(&from, &to)
-            .map(|_| format!("Файл {to} создан на сервере")),
+        ToSftp::CopyRemote(from, to) => {
+            let mut last = None;
+            panel
+                .copy_with_progress(&from, &to, &mut |done, total| {
+                    send_progress(tx_ui, &to, done, total, &mut last);
+                })
+                .map(|_| format!("Файл {to} создан на сервере"))
+        }
     }
 }
 
@@ -189,11 +230,16 @@ impl SftpTab {
         status.set_lines(1);
         status.set_width_chars(60);
         status.add_css_class("remotix-field-caption");
+        let progress = gtk4::ProgressBar::new();
+        progress.set_hexpand(true);
+        progress.set_show_text(true);
+        progress.set_visible(false);
         let statusbar = GtkBox::new(gtk4::Orientation::Horizontal, 8);
         for m in ["margin-top", "margin-bottom", "margin-start", "margin-end"] {
             statusbar.set_property(m, 6);
         }
         statusbar.append(&status);
+        statusbar.append(&progress);
         root.append(&statusbar);
 
         // ---------------- Панели ----------------
@@ -274,7 +320,7 @@ impl SftpTab {
                     let mut changed = false;
                     for cmd in first.into_iter().chain(rx_sftp.try_iter()) {
                         changed = true;
-                        match run_sftp_command(&mut panel, &local_dir, cmd) {
+                        match run_sftp_command(&mut panel, &local_dir, cmd, &tx_ui) {
                             Ok(msg) if !msg.is_empty() => {
                                 let _ = tx_ui.send(ToUi::Status(msg));
                             }
@@ -312,6 +358,7 @@ impl SftpTab {
         // ---------------- Отрисовка удалённого списка ----------------
         {
             let status_out = status.clone();
+            let progress_out = progress.clone();
             let on_state = on_state.clone();
             let list_ref = remote_list.clone();
             let entries_ref = remote_entries.clone();
@@ -334,12 +381,33 @@ impl SftpTab {
                             remote_path.set_text(&title);
                             *entries_ref.borrow_mut() = files;
                         }
+                        Ok(ToUi::Progress { name, done, total }) => {
+                            progress_out.set_visible(true);
+                            if total > 0 {
+                                progress_out
+                                    .set_fraction((done as f64 / total as f64).clamp(0.0, 1.0));
+                                progress_out.set_text(Some(&format!(
+                                    "{name}: {} / {}",
+                                    human_size(done),
+                                    human_size(total)
+                                )));
+                            } else {
+                                progress_out.pulse();
+                                progress_out
+                                    .set_text(Some(&format!("{name}: {}", human_size(done))));
+                            }
+                            status_out.set_text(&format!("Передача {name}…"));
+                        }
                         Ok(ToUi::Status(s)) => {
+                            progress_out.set_visible(false);
+                            progress_out.set_fraction(0.0);
                             status_out.set_text(&s);
                             connected = true;
                             on_state(SessionState::Connected);
                         }
                         Ok(ToUi::Error(e)) => {
+                            progress_out.set_visible(false);
+                            progress_out.set_fraction(0.0);
                             status_out.set_text(&crate::logging::sanitize(&e));
                             if !connected || crate::protocols::ssh::is_host_key_mismatch(&e) {
                                 on_state(SessionState::Failed(e.clone()));
@@ -456,9 +524,12 @@ impl SftpTab {
                 let other = remote_list.clone();
                 let activate = activate.clone();
                 let clip = clip.clone();
+                let remote_entries = remote_entries.clone();
+                let status = status.clone();
                 move |_, key, _, state| {
                     let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
-                    let selected = selected_name(&list, &entries);
+                    let selected = selected_entry(&list, &entries);
+                    let parent = parent_window(&list);
                     match key.name().as_deref() {
                         Some("Tab") => {
                             // Переключаемся на соседнюю панель.
@@ -479,8 +550,8 @@ impl SftpTab {
                         }
                         Some("c") | Some("C") if ctrl => {
                             // Скопировать объект в буфер обмена.
-                            if let Some(name) = selected {
-                                clip.borrow_mut().push(ClipItem::Local(name));
+                            if let Some(entry) = selected {
+                                clip.borrow_mut().push(ClipItem::Local(entry.name));
                             }
                             return glib::Propagation::Stop;
                         }
@@ -493,10 +564,33 @@ impl SftpTab {
                                         let current = dir.lock().unwrap().clone();
                                         let src = current.join(&name);
                                         let dst = current.join(unique_copy_name(&current, &name));
-                                        let _ = std::fs::copy(&src, &dst);
+                                        match std::fs::copy(&src, &dst) {
+                                            Ok(_) => status
+                                                .set_text(&format!("Скопировано локально: {name}")),
+                                            Err(e) => {
+                                                status.set_text(&format!("Копирование {name}: {e}"))
+                                            }
+                                        }
                                     }
                                     ClipItem::Remote(name) => {
-                                        let _ = tx.send(ToSftp::Download(name));
+                                        let to = dir.lock().unwrap().join(&name);
+                                        let tx = tx.clone();
+                                        let send_name = name.clone();
+                                        let send = Rc::new(move || {
+                                            let _ = tx.send(ToSftp::Download(send_name.clone()));
+                                        });
+                                        if to.exists() {
+                                            confirm(
+                                                parent.clone(),
+                                                "Перезаписать локальный файл?",
+                                                &format!(
+                                                    "{name} уже существует в локальном каталоге."
+                                                ),
+                                                send,
+                                            );
+                                        } else {
+                                            send();
+                                        }
                                     }
                                 }
                             }
@@ -505,14 +599,23 @@ impl SftpTab {
                         }
                         Some("Delete") => {
                             // Удалить выделенный объект.
-                            if let Some(name) = selected {
-                                let path = dir.lock().unwrap().join(&name);
-                                let _ = if path.is_dir() {
-                                    std::fs::remove_dir_all(&path)
-                                } else {
-                                    std::fs::remove_file(&path)
-                                };
-                                reload();
+                            if let Some(entry) = selected {
+                                let path = dir.lock().unwrap().join(&entry.name);
+                                let name = entry.name.clone();
+                                let reload = reload.clone();
+                                let status = status.clone();
+                                confirm(
+                                    parent,
+                                    "Удалить объект?",
+                                    &format!("{name} будет удалён без возможности восстановления."),
+                                    Rc::new(move || match remove_local(&path) {
+                                        Ok(()) => {
+                                            status.set_text(&format!("Удалено: {name}"));
+                                            reload();
+                                        }
+                                        Err(e) => status.set_text(&format!("Удаление {name}: {e}")),
+                                    }),
+                                );
                             }
                             return glib::Propagation::Stop;
                         }
@@ -527,37 +630,160 @@ impl SftpTab {
                         }
                         Some("F5") => {
                             // Скопировать на сервер.
-                            if let Some(name) = selected {
-                                let _ = tx.send(ToSftp::Upload(name));
+                            if let Some(entry) = selected {
+                                if entry.is_dir {
+                                    status.set_text(
+                                        "Загрузка каталогов целиком пока не поддерживается",
+                                    );
+                                    return glib::Propagation::Stop;
+                                }
+                                let name = entry.name;
+                                let tx = tx.clone();
+                                let send_name = name.clone();
+                                let send = Rc::new(move || {
+                                    let _ = tx.send(ToSftp::Upload(send_name.clone()));
+                                });
+                                if remote_entries
+                                    .borrow()
+                                    .iter()
+                                    .any(|entry| entry.name == name)
+                                {
+                                    confirm(
+                                        parent,
+                                        "Перезаписать файл на сервере?",
+                                        &format!(
+                                            "{name} уже существует в текущем каталоге сервера."
+                                        ),
+                                        send,
+                                    );
+                                } else {
+                                    send();
+                                }
                             }
                             return glib::Propagation::Stop;
                         }
                         Some("F6") => {
                             // Переименовать локально.
-                            if let Some(name) = selected {
-                                let new_name = format!("{name}.renamed");
-                                let from = dir.lock().unwrap().join(&name);
-                                let to = dir.lock().unwrap().join(&new_name);
-                                if std::fs::rename(&from, &to).is_ok() {
-                                    reload();
-                                }
+                            if let Some(entry) = selected {
+                                let name = entry.name;
+                                let initial = name.clone();
+                                let confirm_parent = parent.clone();
+                                let dir = dir.clone();
+                                let reload = reload.clone();
+                                let status = status.clone();
+                                ask_text(
+                                    parent,
+                                    "Переименовать",
+                                    "Новое имя:",
+                                    &initial,
+                                    Rc::new(move |new_name| {
+                                        if !valid_name(&new_name) {
+                                            status.set_text("Недопустимое имя файла");
+                                            return;
+                                        }
+                                        let from = dir.lock().unwrap().join(&name);
+                                        let to = dir.lock().unwrap().join(&new_name);
+                                        if from == to {
+                                            return;
+                                        }
+                                        if to.exists() {
+                                            // На регистронезависимой ФС `to` может
+                                            // указывать на тот же объект, что и
+                                            // `from`; удалять его нельзя.
+                                            if let (Ok(from_real), Ok(to_real)) = (
+                                                std::fs::canonicalize(&from),
+                                                std::fs::canonicalize(&to),
+                                            ) {
+                                                if from_real == to_real {
+                                                    return;
+                                                }
+                                            }
+                                            let reload = reload.clone();
+                                            let status = status.clone();
+                                            confirm(
+                                                confirm_parent.clone(),
+                                                "Перезаписать объект?",
+                                                &format!("{new_name} уже существует."),
+                                                Rc::new(move || {
+                                                    let _ = remove_local(&to);
+                                                    match std::fs::rename(&from, &to) {
+                                                        Ok(()) => {
+                                                            status.set_text(&format!(
+                                                                "Переименовано в {new_name}"
+                                                            ));
+                                                            reload();
+                                                        }
+                                                        Err(e) => status.set_text(&format!(
+                                                            "Переименование: {e}"
+                                                        )),
+                                                    }
+                                                }),
+                                            );
+                                        } else {
+                                            match std::fs::rename(&from, &to) {
+                                                Ok(()) => {
+                                                    status.set_text(&format!(
+                                                        "Переименовано в {new_name}"
+                                                    ));
+                                                    reload();
+                                                }
+                                                Err(e) => {
+                                                    status.set_text(&format!("Переименование: {e}"))
+                                                }
+                                            }
+                                        }
+                                    }),
+                                );
                             }
                             return glib::Propagation::Stop;
                         }
                         Some("F7") => {
-                            let _ = tx.send(ToSftp::Mkdir("new-folder".to_string()));
+                            // Создать локальный каталог.
+                            let dir = dir.clone();
+                            let reload = reload.clone();
+                            let status = status.clone();
+                            ask_text(
+                                parent,
+                                "Создать каталог",
+                                "Имя каталога:",
+                                "new-folder",
+                                Rc::new(move |name| {
+                                    if !valid_name(&name) {
+                                        status.set_text("Недопустимое имя каталога");
+                                        return;
+                                    }
+                                    let path = dir.lock().unwrap().join(&name);
+                                    match std::fs::create_dir(&path) {
+                                        Ok(()) => {
+                                            status.set_text(&format!("Каталог {name} создан"));
+                                            reload();
+                                        }
+                                        Err(e) => status
+                                            .set_text(&format!("Создание каталога {name}: {e}")),
+                                    }
+                                }),
+                            );
                             return glib::Propagation::Stop;
                         }
                         Some("F8") => {
-                            // Удалить локально.
-                            if let Some(name) = selected {
-                                let path = dir.lock().unwrap().join(&name);
-                                let _ = if path.is_dir() {
-                                    std::fs::remove_dir_all(&path)
-                                } else {
-                                    std::fs::remove_file(&path)
-                                };
-                                reload();
+                            // Удалить локально (с подтверждением).
+                            if let Some(entry) = selected {
+                                let path = dir.lock().unwrap().join(&entry.name);
+                                let name = entry.name.clone();
+                                let reload = reload.clone();
+                                let status = status.clone();
+                                confirm(
+                                    parent,
+                                    "Удалить объект?",
+                                    &format!("{name} будет удалён без возможности восстановления."),
+                                    Rc::new(move || match remove_local(&path) {
+                                        Ok(()) => {
+                                            status.set_text(&format!("Удалено: {name}"));
+                                            reload();
+                                        }
+                                        Err(e) => status.set_text(&format!("Удаление {name}: {e}")),
+                                    }),
+                                );
                             }
                             return glib::Propagation::Stop;
                         }
@@ -609,9 +835,12 @@ impl SftpTab {
                 let other = local_list.clone();
                 let activate = activate.clone();
                 let clip = clip.clone();
+                let local_dir = local_dir.clone();
+                let status = status.clone();
                 move |_, key, _, state| {
                     let ctrl = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
-                    let selected = selected_name(&list, &entries);
+                    let selected = selected_entry(&list, &entries);
+                    let parent = parent_window(&list);
                     match key.name().as_deref() {
                         Some("Tab") => {
                             // Переключаемся на соседнюю панель.
@@ -635,33 +864,93 @@ impl SftpTab {
                             return glib::Propagation::Stop;
                         }
                         Some("F5") => {
-                            if let Some(name) = selected {
-                                let _ = tx.send(ToSftp::Download(name));
+                            if let Some(entry) = selected {
+                                if entry.is_dir {
+                                    status.set_text(
+                                        "Скачивание каталогов целиком пока не поддерживается",
+                                    );
+                                    return glib::Propagation::Stop;
+                                }
+                                let name = entry.name;
+                                let to = local_dir.lock().unwrap().join(&name);
+                                let tx = tx.clone();
+                                let send_name = name.clone();
+                                let send = Rc::new(move || {
+                                    let _ = tx.send(ToSftp::Download(send_name.clone()));
+                                });
+                                if to.exists() {
+                                    confirm(
+                                        parent,
+                                        "Перезаписать локальный файл?",
+                                        &format!("{name} уже существует в локальном каталоге."),
+                                        send,
+                                    );
+                                } else {
+                                    send();
+                                }
                             }
                             return glib::Propagation::Stop;
                         }
                         Some("F6") => {
                             // Переименовать на сервере.
-                            if let Some(name) = selected {
-                                let _ = tx
-                                    .send(ToSftp::Rename(name.clone(), format!("{name}.renamed")));
+                            if let Some(entry) = selected {
+                                let name = entry.name;
+                                let initial = name.clone();
+                                let tx = tx.clone();
+                                ask_text(
+                                    parent,
+                                    "Переименовать на сервере",
+                                    "Новое имя:",
+                                    &initial,
+                                    Rc::new(move |new_name| {
+                                        if !valid_name(&new_name) || new_name == name {
+                                            return;
+                                        }
+                                        let _ = tx.send(ToSftp::Rename(
+                                            name.clone(),
+                                            new_name,
+                                        ));
+                                    }),
+                                );
                             }
                             return glib::Propagation::Stop;
                         }
                         Some("F7") => {
-                            let _ = tx.send(ToSftp::Mkdir("new-folder".to_string()));
+                            // Создать каталог на сервере.
+                            let tx = tx.clone();
+                            ask_text(
+                                parent,
+                                "Создать каталог на сервере",
+                                "Имя каталога:",
+                                "new-folder",
+                                Rc::new(move |name| {
+                                    if valid_name(&name) {
+                                        let _ = tx.send(ToSftp::Mkdir(name));
+                                    }
+                                }),
+                            );
                             return glib::Propagation::Stop;
                         }
                         Some("F8") => {
-                            if let Some(name) = selected {
-                                let _ = tx.send(ToSftp::Remove(name));
+                            // Удалить на сервере с подтверждением.
+                            if let Some(entry) = selected {
+                                let name = entry.name;
+                                let tx = tx.clone();
+                                confirm(
+                                    parent,
+                                    "Удалить объект на сервере?",
+                                    &format!("{name} будет удалён без возможности восстановления."),
+                                    Rc::new(move || {
+                                        let _ = tx.send(ToSftp::Remove(name.clone()));
+                                    }),
+                                );
                             }
                             return glib::Propagation::Stop;
                         }
                         Some("c") | Some("C") if ctrl => {
                             // Скопировать объект в буфер обмена.
-                            if let Some(name) = selected {
-                                clip.borrow_mut().push(ClipItem::Remote(name));
+                            if let Some(entry) = selected {
+                                clip.borrow_mut().push(ClipItem::Remote(entry.name));
                             }
                             return glib::Propagation::Stop;
                         }
@@ -671,21 +960,59 @@ impl SftpTab {
                             for item in items {
                                 match item {
                                     ClipItem::Local(name) => {
-                                        let _ = tx.send(ToSftp::Upload(name));
+                                        let tx = tx.clone();
+                                        let send_name = name.clone();
+                                        let send = Rc::new(move || {
+                                            let _ = tx.send(ToSftp::Upload(send_name.clone()));
+                                        });
+                                        if entries
+                                            .borrow()
+                                            .iter()
+                                            .any(|entry| entry.name == name)
+                                        {
+                                            confirm(
+                                                parent.clone(),
+                                                "Перезаписать файл на сервере?",
+                                                &format!(
+                                                    "{name} уже существует на сервере."
+                                                ),
+                                                send,
+                                            );
+                                        } else {
+                                            send();
+                                        }
                                     }
                                     ClipItem::Remote(name) => {
-                                        let _ = tx.send(ToSftp::CopyRemote(
-                                            name.clone(),
-                                            unique_copy_name(&std::path::PathBuf::from("."), &name),
-                                        ));
+                                        if entries
+                                            .borrow()
+                                            .iter()
+                                            .any(|entry| entry.name == name && entry.is_dir)
+                                        {
+                                            status.set_text(
+                                                "Копирование каталогов на сервере пока не поддерживается",
+                                            );
+                                            continue;
+                                        }
+                                        let target =
+                                            unique_remote_name(&entries.borrow(), &name);
+                                        let _ = tx.send(ToSftp::CopyRemote(name, target));
                                     }
                                 }
                             }
                             return glib::Propagation::Stop;
                         }
                         Some("Delete") => {
-                            if let Some(name) = selected {
-                                let _ = tx.send(ToSftp::Remove(name));
+                            if let Some(entry) = selected {
+                                let name = entry.name;
+                                let tx = tx.clone();
+                                confirm(
+                                    parent,
+                                    "Удалить объект на сервере?",
+                                    &format!("{name} будет удалён без возможности восстановления."),
+                                    Rc::new(move || {
+                                        let _ = tx.send(ToSftp::Remove(name.clone()));
+                                    }),
+                                );
                             }
                             return glib::Propagation::Stop;
                         }
@@ -797,6 +1124,18 @@ fn unique_copy_name(dir: &std::path::Path, name: &str) -> String {
     if !dir.join(name).exists() {
         return name.to_string();
     }
+    let mut index = 1u32;
+    loop {
+        let candidate = copy_name(name, index);
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+        index = index.saturating_add(1);
+    }
+}
+
+/// Имя копии с номером: `файл (копия).txt`, `файл (копия 2).txt`, …
+fn copy_name(name: &str, index: u32) -> String {
     let path = std::path::Path::new(name);
     let stem = path
         .file_stem()
@@ -805,9 +1144,14 @@ fn unique_copy_name(dir: &std::path::Path, name: &str) -> String {
     let ext = path
         .extension()
         .map(|s| format!(".{}", s.to_string_lossy()));
+    let suffix = if index <= 1 {
+        " (копия)".to_string()
+    } else {
+        format!(" (копия {index})")
+    };
     match ext {
-        Some(e) => format!("{stem} (копия){e}"),
-        None => format!("{stem} (копия)"),
+        Some(e) => format!("{stem}{suffix}{e}"),
+        None => format!("{stem}{suffix}"),
     }
 }
 
@@ -857,17 +1201,156 @@ fn move_selection(list: &ListBox, key: &str) {
     }
 }
 
-/// Имя выбранного элемента списка (None — «..» или ничего не выбрано).
-fn selected_name(list: &ListBox, entries: &Rc<RefCell<Vec<Entry>>>) -> Option<String> {
+/// Выбранный элемент списка (None — «..» или ничего не выбрано).
+fn selected_entry(list: &ListBox, entries: &Rc<RefCell<Vec<Entry>>>) -> Option<Entry> {
     let row = list.selected_row()?;
     let index = row.index();
     if index <= 0 {
         return None;
     }
-    entries
-        .borrow()
-        .get(index as usize - 1)
-        .map(|e| e.name.clone())
+    entries.borrow().get(index as usize - 1).cloned()
+}
+
+/// Имя выбранного элемента списка (None — «..» или ничего не выбрано).
+fn selected_name(list: &ListBox, entries: &Rc<RefCell<Vec<Entry>>>) -> Option<String> {
+    selected_entry(list, entries).map(|entry| entry.name)
+}
+
+/// Проверяет имя, введённое в диалоге: без путей и переходов вверх.
+fn valid_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
+}
+
+/// Родительское окно для модального диалога.
+fn parent_window(widget: &impl IsA<gtk4::Widget>) -> Option<gtk4::Window> {
+    widget
+        .root()
+        .and_then(|root| root.downcast::<gtk4::Window>().ok())
+}
+
+/// Небольшой диалог ввода строки (F6/F7 в духе Far).
+fn ask_text(
+    parent: Option<gtk4::Window>,
+    title: &str,
+    label: &str,
+    initial: &str,
+    on_ok: Rc<dyn Fn(String)>,
+) {
+    let window = gtk4::Window::builder()
+        .title(title)
+        .modal(true)
+        .default_width(380)
+        .resizable(false)
+        .build();
+    if let Some(parent) = parent.as_ref() {
+        window.set_transient_for(Some(parent));
+    }
+
+    let content = GtkBox::new(gtk4::Orientation::Vertical, 8);
+    for m in ["margin-top", "margin-bottom", "margin-start", "margin-end"] {
+        content.set_property(m, 12);
+    }
+    let caption = Label::new(Some(label));
+    caption.set_xalign(0.0);
+    content.append(&caption);
+
+    let entry = gtk4::Entry::new();
+    entry.set_text(initial);
+    entry.select_region(0, -1);
+    content.append(&entry);
+
+    let buttons = GtkBox::new(gtk4::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk4::Align::End);
+    let cancel = gtk4::Button::with_label("Отмена");
+    let ok = gtk4::Button::with_label("OK");
+    ok.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&ok);
+    content.append(&buttons);
+    window.set_child(Some(&content));
+    window.set_default_widget(Some(&ok));
+
+    {
+        let window = window.clone();
+        cancel.connect_clicked(move |_| window.close());
+    }
+    {
+        let window = window.clone();
+        let entry = entry.clone();
+        let on_ok = on_ok.clone();
+        ok.connect_clicked(move |_| {
+            let value = entry.text().trim().to_string();
+            if value.is_empty() {
+                return;
+            }
+            window.close();
+            on_ok(value);
+        });
+    }
+    {
+        let ok = ok.clone();
+        entry.connect_activate(move |_| ok.emit_clicked());
+    }
+
+    window.present();
+    entry.grab_focus();
+}
+
+/// Подтверждение потенциально разрушительной операции.
+fn confirm(parent: Option<gtk4::Window>, title: &str, message: &str, on_ok: Rc<dyn Fn()>) {
+    let dialog = gtk4::MessageDialog::builder()
+        .modal(true)
+        .message_type(gtk4::MessageType::Question)
+        .text(title)
+        .secondary_text(message)
+        .build();
+    if let Some(parent) = parent.as_ref() {
+        dialog.set_transient_for(Some(parent));
+    }
+    dialog.add_button("Отмена", gtk4::ResponseType::Cancel);
+    dialog.add_button("Продолжить", gtk4::ResponseType::Accept);
+    dialog.set_default_response(gtk4::ResponseType::Cancel);
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk4::ResponseType::Accept {
+            on_ok();
+        }
+        dialog.close();
+    });
+    dialog.present();
+}
+
+/// Удаляет локальный файл или каталог (каталог — рекурсивно).
+fn remove_local(path: &std::path::Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Уникальное имя копии в удалённом каталоге.
+///
+/// Сравнение без учёта регистра: SFTP-сервер может работать на Windows, где
+/// `Report.txt` и `report.txt` — один и тот же файл.
+fn unique_remote_name(entries: &[Entry], name: &str) -> String {
+    let taken = |candidate: &str| {
+        let candidate = candidate.to_lowercase();
+        entries
+            .iter()
+            .any(|entry| entry.name.to_lowercase() == candidate)
+    };
+    if !taken(name) {
+        return name.to_string();
+    }
+    let mut index = 1u32;
+    loop {
+        let candidate = copy_name(name, index);
+        if !taken(&candidate) {
+            return candidate;
+        }
+        index = index.saturating_add(1);
+    }
 }
 
 /// «Человекочитаемый» размер файла.
@@ -883,5 +1366,65 @@ fn human_size(size: u64) -> String {
         format!("{size} {}", UNITS[0])
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str) -> Entry {
+        Entry {
+            name: name.to_string(),
+            is_dir: false,
+            size: 0,
+            modified: 0,
+        }
+    }
+
+    #[test]
+    fn remote_copy_name_skips_existing_copies() {
+        let entries = vec![entry("report.txt"), entry("report (копия).txt")];
+        assert_eq!(
+            unique_remote_name(&entries, "report.txt"),
+            "report (копия 2).txt"
+        );
+        assert_eq!(unique_remote_name(&entries, "new.txt"), "new.txt");
+    }
+
+    #[test]
+    fn remote_copy_name_respects_windows_case() {
+        let entries = vec![entry("REPORT.TXT")];
+        assert_eq!(
+            unique_remote_name(&entries, "report.txt"),
+            "report (копия).txt"
+        );
+    }
+
+    #[test]
+    fn remote_copy_name_respects_cyrillic_case() {
+        let entries = vec![entry("ОТЧЁТ.TXT")];
+        assert_eq!(
+            unique_remote_name(&entries, "отчёт.txt"),
+            "отчёт (копия).txt"
+        );
+    }
+
+    #[test]
+    fn local_copy_name_skips_existing_copies() {
+        let dir = std::env::temp_dir().join(format!(
+            "remotix-copy-names-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("report.txt"), b"one").unwrap();
+        std::fs::write(dir.join("report (копия).txt"), b"two").unwrap();
+        assert_eq!(unique_copy_name(&dir, "report.txt"), "report (копия 2).txt");
+        assert_eq!(unique_copy_name(&dir, "other.txt"), "other.txt");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

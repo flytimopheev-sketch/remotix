@@ -1,5 +1,5 @@
 Name:           remotix
-Version:        1.10.0
+Version:        1.11.0
 Release:        1%{?dist}
 Summary:        Клиент удалённого доступа (RDP/SSH) для РЕД ОС
 License:        MIT
@@ -67,6 +67,14 @@ install -Dm644 LICENSE %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
 %{_datadir}/metainfo/remotix.metainfo.xml
 
 %changelog
+* Fri Dec 04 2026 Remotix Team <flytimopheev@gmail.com> - 1.11.0
+- RDP: переадресация домашнего каталога и виртуального PostScript-принтера
+- RDP: проверка TLS-сертификата по системным корням, явное отключение в профиле
+- RDP: исправлены правая кнопка и двойной клик, вход доменного администратора
+- RDP: понятные ошибки декодирования вместо ссылки на function.rs:250
+- SFTP: работа от root через sudo/su, горячие клавиши Far/MC и прогресс передачи
+- Быстрое подключение: host, user@host и URI ssh://, rdp://, vnc://
+- «О программе»: только автор, без ссылки на репозиторий
 * Tue Dec 01 2026 Remotix Team <flytimopheev@gmail.com> - 1.10.0
 - SSH: переадресация портов L/R/D и SOCKS5-прокси из профиля
 - SSH: импорт ~/.ssh/config с ProxyJump, ServerAliveInterval и форвардами

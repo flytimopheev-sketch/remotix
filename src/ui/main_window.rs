@@ -171,8 +171,12 @@ impl MainWindow {
         sidebar.add_css_class("remotix-sidebar");
 
         let quick_entry = Entry::new();
-        quick_entry.set_placeholder_text(Some("Быстрое подключение: user@host"));
-        quick_entry.set_tooltip_text(Some("SSH-сессия без создания профиля"));
+        quick_entry.set_placeholder_text(Some("Быстро: host, user@host, rdp://host"));
+        quick_entry.set_tooltip_text(Some(
+            "Подключение без создания профиля. По умолчанию SSH; схемы rdp://, \
+             vnc:// и ssh:// выбирают протокол, порт можно указать через двоеточие. \
+             Сохранённый профиль с тем же хостом и логином подхватит пароль/ключ.",
+        ));
         let quick_btn = Button::with_label("Подключиться");
         quick_btn.add_css_class("suggested-action");
 
@@ -446,15 +450,21 @@ impl MainWindow {
         }
     }
 
-    /// Быстрое подключение: `user@host` — SSH-сессия без профиля.
+    /// Быстрое подключение: `host`, `user@host` или URI (`rdp://`, `vnc://`,
+    /// `ssh://`) без создания профиля. Сохранённый профиль с тем же
+    /// протоколом, хостом, портом и логином подхватывается автоматически —
+    /// вместе с сохранёнными ключами и паролем.
     pub fn quick_connect(&self) {
         let text = self.quick_entry.text().trim().to_string();
-        match quick_profile(&text) {
-            Some(profile) => {
+        match ConnectTarget::parse(&text) {
+            Ok(target) => {
                 self.quick_entry.set_text("");
-                self.connect_profile(profile);
+                self.connect_target(target);
             }
-            None => self.set_status("Формат быстрого подключения: user@host"),
+            Err(e) => self.set_status(&format!(
+                "Быстрое подключение: {e}. Примеры: host, user@host, \
+                 rdp://user@host, vnc://host:5900"
+            )),
         }
     }
 
@@ -2420,42 +2430,6 @@ fn group_depth(id: i64, groups: &[(i64, String, Option<i64>)]) -> usize {
     depth
 }
 
-/// Разбор быстрого подключения "user@host" или "host".
-fn quick_profile(text: &str) -> Option<Profile> {
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let (username, host) = match text.split_once('@') {
-        Some((u, h)) => (Some(u.to_string()), h.to_string()),
-        None => (None, text.to_string()),
-    };
-    Some(Profile {
-        id: 0,
-        name: host.clone(),
-        protocol: Protocol::Ssh,
-        host,
-        port: 22,
-        username,
-        password: None,
-        ssh_key_path: None,
-        ssh_key_passphrase: None,
-        root_password: None,
-        group_id: None,
-        bastion_profile_id: None,
-        tags: vec![],
-        icon: None,
-        notes: None,
-        mac_address: None,
-        rdp_options: Default::default(),
-        vnc_options: Default::default(),
-        ssh_options: Default::default(),
-        created_at: 0,
-        updated_at: 0,
-        last_connected_at: None,
-    })
-}
-
 /// Признак пустого (или отсутствующего) логина.
 fn username_missing(profile: &Profile) -> bool {
     profile
@@ -2500,7 +2474,9 @@ mod tests {
 
     #[test]
     fn rdp_credentials_prompt_only_for_missing_values() {
-        let mut profile = quick_profile("host").expect("профиль быстрого подключения");
+        let mut profile = ConnectTarget::parse("host")
+            .expect("профиль быстрого подключения")
+            .to_profile();
         profile.protocol = Protocol::Rdp;
         assert!(
             rdp_credentials_missing(&profile),

@@ -125,6 +125,7 @@ impl ProfileEditor {
         let key_path = Entry::new();
         key_path.set_placeholder_text(Some("~/.ssh/id_ed25519"));
         let su_to_root = Switch::new();
+        su_to_root.set_halign(gtk4::Align::Start);
         su_to_root.set_active(false);
         let root_password = PasswordEntry::new();
         root_password.set_show_peek_icon(true);
@@ -141,6 +142,7 @@ impl ProfileEditor {
         ));
         // Автоматическое переподключение после обрыва.
         let auto_reconnect = Switch::new();
+        auto_reconnect.set_halign(gtk4::Align::Start);
         auto_reconnect.set_active(true);
         auto_reconnect
             .set_tooltip_text(Some("Автоматически восстановить оборвавшуюся SSH-сессию."));
@@ -176,11 +178,35 @@ impl ProfileEditor {
             .selected(0)
             .build();
         let legacy_rdp = Switch::new();
+        legacy_rdp.set_halign(gtk4::Align::Start);
         legacy_rdp.set_active(false);
         legacy_rdp.set_tooltip_text(Some(
             "Standard RDP Security: шифрование RC4 без TLS и без проверки \
              подлинности сервера. Включайте только для доверенных сетей и \
              старых серверов, которые не поддерживают NLA/TLS.",
+        ));
+        let ignore_certificate = Switch::new();
+        ignore_certificate.set_halign(gtk4::Align::Start);
+        ignore_certificate.set_active(false);
+        ignore_certificate.set_tooltip_text(Some(
+            "Не проверять TLS-сертификат RDP-сервера. Нужно для самоподписанных \
+             сертификатов. По умолчанию сертификат проверяется по системным \
+             корневым центрам; отключайте проверку только в доверенной сети.",
+        ));
+        let redirect_drives = Switch::new();
+        redirect_drives.set_halign(gtk4::Align::Start);
+        redirect_drives.set_active(false);
+        redirect_drives.set_tooltip_text(Some(
+            "Показать домашний каталог Linux в удалённом Проводнике Windows. \
+             Требует поддержки RDPDR на сервере.",
+        ));
+        let redirect_printers = Switch::new();
+        redirect_printers.set_halign(gtk4::Align::Start);
+        redirect_printers.set_active(false);
+        redirect_printers.set_tooltip_text(Some(
+            "Виртуальный принтер Remotix: задания печати из удалённого сеанса \
+             сохраняются в формате PostScript (.ps) в локальном каталоге. \
+             Автоматическая отправка на локальные принтеры не выполняется.",
         ));
 
         // Значения по умолчанию берём из настроек приложения.
@@ -231,6 +257,9 @@ impl ProfileEditor {
             };
             resolution.set_selected(idx);
             legacy_rdp.set_active(p.rdp_options.allow_legacy_security);
+            ignore_certificate.set_active(p.rdp_options.ignore_certificate);
+            redirect_drives.set_active(p.rdp_options.redirect_drives);
+            redirect_printers.set_active(p.rdp_options.redirect_printers);
             if let Some(current) = p.bastion_profile_id {
                 if let Some(pos) = bastion_ids.iter().position(|id| *id == current) {
                     bastion.set_selected(pos as u32 + 1);
@@ -292,10 +321,28 @@ impl ProfileEditor {
             "Разрешить незащищённый RDP (RC4):",
             &legacy_rdp,
         );
-        let cap_bastion = add_field(&extra_grid, 6, "Бастион (SSH):", &bastion);
-        let cap_keepalive = add_field(&extra_grid, 7, "Keepalive (сек):", &keepalive);
-        let cap_reconnect = add_field(&extra_grid, 8, "Авто-переподключение:", &auto_reconnect);
-        let cap_forwards = add_field(&extra_grid, 9, "Переадресация портов:", &forwards_scroll);
+        let cap_cert = add_field(
+            &extra_grid,
+            6,
+            "Не проверять сертификат RDP:",
+            &ignore_certificate,
+        );
+        let cap_drives = add_field(
+            &extra_grid,
+            7,
+            "Переадресовать домашнюю папку:",
+            &redirect_drives,
+        );
+        let cap_printers = add_field(
+            &extra_grid,
+            8,
+            "Переадресовать принтер (PostScript):",
+            &redirect_printers,
+        );
+        let cap_bastion = add_field(&extra_grid, 9, "Бастион (SSH):", &bastion);
+        let cap_keepalive = add_field(&extra_grid, 10, "Keepalive (сек):", &keepalive);
+        let cap_reconnect = add_field(&extra_grid, 11, "Авто-переподключение:", &auto_reconnect);
+        let cap_forwards = add_field(&extra_grid, 12, "Переадресация портов:", &forwards_scroll);
 
         name.set_hexpand(true);
         host.set_hexpand(true);
@@ -358,6 +405,9 @@ impl ProfileEditor {
             let domain = domain.clone();
             let resolution = resolution.clone();
             let legacy_rdp = legacy_rdp.clone();
+            let ignore_certificate = ignore_certificate.clone();
+            let redirect_drives = redirect_drives.clone();
+            let redirect_printers = redirect_printers.clone();
             let bastion = bastion.clone();
             let keepalive = keepalive.clone();
             let auto_reconnect = auto_reconnect.clone();
@@ -368,6 +418,9 @@ impl ProfileEditor {
             let cap_domain = cap_domain.clone();
             let cap_res = cap_res.clone();
             let cap_legacy = cap_legacy.clone();
+            let cap_cert = cap_cert.clone();
+            let cap_drives = cap_drives.clone();
+            let cap_printers = cap_printers.clone();
             let cap_bastion = cap_bastion.clone();
             let cap_keepalive = cap_keepalive.clone();
             let cap_reconnect = cap_reconnect.clone();
@@ -388,6 +441,12 @@ impl ProfileEditor {
                 cap_res.set_visible(is_rdp);
                 legacy_rdp.set_visible(is_rdp);
                 cap_legacy.set_visible(is_rdp);
+                ignore_certificate.set_visible(is_rdp);
+                cap_cert.set_visible(is_rdp);
+                redirect_drives.set_visible(is_rdp);
+                cap_drives.set_visible(is_rdp);
+                redirect_printers.set_visible(is_rdp);
+                cap_printers.set_visible(is_rdp);
                 bastion.set_visible(is_ssh);
                 cap_bastion.set_visible(is_ssh);
                 keepalive.set_visible(is_ssh);
@@ -440,6 +499,9 @@ impl ProfileEditor {
             let domain = domain.clone();
             let resolution = resolution.clone();
             let legacy_rdp = legacy_rdp.clone();
+            let ignore_certificate = ignore_certificate.clone();
+            let redirect_drives = redirect_drives.clone();
+            let redirect_printers = redirect_printers.clone();
             let bastion = bastion.clone();
             let bastion_ids = bastion_ids.clone();
             let keepalive = keepalive.clone();
@@ -451,6 +513,10 @@ impl ProfileEditor {
             let base_options = existing
                 .as_ref()
                 .map(|p| p.ssh_options.clone())
+                .unwrap_or_default();
+            let base_rdp_options = existing
+                .as_ref()
+                .map(|p| p.rdp_options.clone())
                 .unwrap_or_default();
             let db = state.db.clone();
             let on_saved = Rc::new(on_saved);
@@ -542,14 +608,17 @@ impl ProfileEditor {
                 profile.ssh_options = options;
                 profile.bastion_profile_id = bastion_profile_id;
 
-                let rdp = crate::models::profile::RdpOptions {
-                    width,
-                    height,
-                    domain: domain.text().trim().to_string(),
-                    nla: nla_default,
-                    allow_legacy_security: legacy_rdp.is_active(),
-                    ..crate::models::profile::RdpOptions::default()
-                };
+                // Берём существующие RDP-опции, чтобы не потерять настройки,
+                // которых нет в редакторе (буфер обмена и т.п.).
+                let mut rdp = base_rdp_options.clone();
+                rdp.width = width;
+                rdp.height = height;
+                rdp.domain = domain.text().trim().to_string();
+                rdp.nla = nla_default;
+                rdp.allow_legacy_security = legacy_rdp.is_active();
+                rdp.ignore_certificate = ignore_certificate.is_active();
+                rdp.redirect_drives = redirect_drives.is_active();
+                rdp.redirect_printers = redirect_printers.is_active();
                 profile.rdp_options = rdp;
 
                 let result = match profile_id {

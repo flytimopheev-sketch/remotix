@@ -690,16 +690,15 @@ impl RdpViewer {
             let area_release = area_ref.clone();
             let remote_release = remote_size.clone();
             let pressed_release = pressed.clone();
-            controller.connect_pressed(move |_, button, x, y| {
-                // Клик по удалённому экрану одновременно возвращает фокус
-                // клавиатуре: иначе после переключения вкладки клавиши не шли.
+            controller.connect_pressed(move |gesture, _n_press, x, y| {
+                // В GTK4 второй аргумент сигнала pressed/released — это
+                // количество нажатий (n_press), а не номер кнопки. Номер
+                // кнопки нужно брать у самого жеста: иначе правая кнопка
+                // превращалась в левую, а второй клик двойного — в среднюю.
                 area_ref.grab_focus();
                 pointer.set((x, y));
-                let bit = match button {
-                    1 => MOUSE_LEFT,
-                    2 => MOUSE_MIDDLE,
-                    3 => MOUSE_RIGHT,
-                    _ => return,
+                let Some(bit) = gdk_button_bit(gesture.current_button()) else {
+                    return;
                 };
                 let (rw, rh) = remote_size.get();
                 if rw == 0 || rh == 0 {
@@ -715,12 +714,9 @@ impl RdpViewer {
                 });
             });
             let mode_release = scale_mode.clone();
-            controller.connect_released(move |_, button, x, y| {
-                let bit = match button {
-                    1 => MOUSE_LEFT,
-                    2 => MOUSE_MIDDLE,
-                    3 => MOUSE_RIGHT,
-                    _ => return,
+            controller.connect_released(move |gesture, _n_press, x, y| {
+                let Some(bit) = gdk_button_bit(gesture.current_button()) else {
+                    return;
                 };
                 let (rw, rh) = remote_release.get();
                 if rw == 0 || rh == 0 {
@@ -834,6 +830,18 @@ fn send_clipboard_text(
         *last_remote.borrow_mut() = None;
         let _ = tx.send(ToRdp::ClipboardText(text));
     });
+}
+
+/// Переводит номер кнопки GDK (1 — левая, 2 — средняя, 3 — правая) в маску
+/// RDP. Номер кнопки берётся из `GestureClick::current_button()`, а не из
+/// аргумента сигнала: там передаётся `n_press`.
+fn gdk_button_bit(button: u32) -> Option<u8> {
+    match button {
+        1 => Some(MOUSE_LEFT),
+        2 => Some(MOUSE_MIDDLE),
+        3 => Some(MOUSE_RIGHT),
+        _ => None,
+    }
 }
 
 /// Переводит координаты виджета в координаты удалённого экрана.
@@ -953,6 +961,18 @@ fn scancode_for(key: gdk::Key) -> Option<(u8, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gdk_buttons_map_to_rdp_masks() {
+        assert_eq!(gdk_button_bit(1), Some(MOUSE_LEFT));
+        assert_eq!(gdk_button_bit(2), Some(MOUSE_MIDDLE));
+        assert_eq!(gdk_button_bit(3), Some(MOUSE_RIGHT));
+        // Кнопки 4/5 — колесо, 8/9 — боковые; RDP-просмотрщик их не
+        // обрабатывает через GestureClick.
+        assert_eq!(gdk_button_bit(0), None);
+        assert_eq!(gdk_button_bit(4), None);
+        assert_eq!(gdk_button_bit(8), None);
+    }
 
     /// Живой smoke-тест RDP-просмотрщика: X11 + xrdp на 127.0.0.1:3389.
     ///

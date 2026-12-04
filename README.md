@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-%D0%A0%D0%95%D0%94%20%D0%9E%D0%A1%207%20%7C%208-crimson?style=flat-square)](#-установка)
 [![CI](https://github.com/flytimopheev-sketch/remotix/actions/workflows/build-rpm.yml/badge.svg?branch=main)](https://github.com/flytimopheev-sketch/remotix/actions/workflows/build-rpm.yml)
-[![Release](https://img.shields.io/badge/release-1.10.0-blue?style=flat-square)](https://github.com/flytimopheev-sketch/remotix/releases)
+[![Release](https://img.shields.io/badge/release-1.11.0-blue?style=flat-square)](https://github.com/flytimopheev-sketch/remotix/releases)
 
 Единый интерфейс для подключения к удалённым рабочим столам и серверам.
 Написан на Rust + GTK4, работает **полностью офлайн**: без облака, без телеметрии,
@@ -51,10 +51,14 @@ Remotix — это «одно окно» для всех удалённых по
 | Генератор паролей в редакторе профиля (`OsRng`, 20 символов) | ✅ готово |
 | Палитры терминала: тёмная, светлая, Solarized, Dracula, Nord, Gruvbox | ✅ готово |
 | **RDP: просмотрщик удалённого рабочего стола (IronRDP, NLA/CredSSP)** | ✅ готово |
-| SFTP: две панели, загрузка/скачивание, создание и удаление | ✅ готово |
+| RDP: проверка TLS-сертификата, явное отключение для самоподписанных | ✅ готово |
+| RDP: переадресация домашней папки (RDPDR) и виртуального PostScript-принтера | ✅ готово |
+| RDP: исправлены правая кнопка, двойной клик и доменный вход администратора | ✅ готово |
+| SFTP: две панели, F5–F8, диалоги, прогресс передачи и безопасные копии | ✅ готово |
+| SFTP от root через `sudo`/`su` (OpenSSH `sftp-server`) | ✅ готово |
 | Журнал подключений: сводка, период, топ профилей, экспорт в CSV | ✅ готово |
-| Быстрое подключение `user@host` без создания профиля | ✅ готово |
-| Запуск по ссылке: `--connect`, `ssh://`, `rdp://`, `vnc://` | ✅ готово |
+| Быстрое подключение: `host`, `user@host`, URI `ssh://`/`rdp://`/`vnc://` | ✅ готово (VNC в разработке) |
+| Запуск по ссылке: `--connect`, `ssh://`, `rdp://` (VNC в разработке) | ✅ готово |
 | Блокировка интерфейса по `Ctrl+L` | ✅ готово |
 | Двухступенчатый вход SSH (admin → `su -` → root) | ✅ готово |
 | **Параметры**: темы, терминал, RDP, смена мастер-пароля, импорт/экспорт | ✅ готово |
@@ -113,7 +117,7 @@ Remotix — это «одно окно» для всех удалённых по
 ### Готовый RPM-пакет
 
 ```bash
-sudo dnf install ./remotix-1.10.0-1.x86_64.rpm
+sudo dnf install ./remotix-1.11.0-1.x86_64.rpm
 ```
 
 После установки Remotix появляется в меню приложений («Сеть → Remotix»),

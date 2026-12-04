@@ -10,34 +10,48 @@
 ## Проект
 - github.com/flytimopheev-sketch/remotix (MIT, ветка main).
 - Клиент удалённого доступа для РЕД ОС: SSH, RDP, SFTP, VNC. Rust + GTK4, офлайн.
-- Последний опубликованный релиз: **v1.10.0** (01.12.2026, коммит `694e8ae3`),
-  RPM прикреплены к GitHub Release; CI run #140 — success.
+- Последний опубликованный релиз до 1.11.0: **v1.10.0** (01.12.2026,
+  коммит `694e8ae3`), RPM прикреплены к GitHub Release; CI run #140 — success.
 - В 1.10.0 вошли: `d4bbe314` (RDP-мышь/RC4-подсказка/автологин, SFTP-вход),
   `e8352519` (импорт `~/.ssh/config`: ProxyJump, keepalive, forwards; поля
   профиля), `3dbe28b3` (переадресация L/R/D + SOCKS5, автопереподключение,
   две панели), `694e8ae3` (версия 1.10.0, CHANGELOG/spec/README).
-- `main` синхронизирован с `origin/main`, рабочее дерево чистое.
+- **v1.11.0** (04.12.2026) закрывает все 9 пунктов заказчика от 01.12.2026:
+  релизный коммит содержит версию 1.11.0, CHANGELOG, spec, metainfo, README,
+  CONTEXT и весь код. Тег `v1.11.0` ставится на этот коммит после зелёного CI;
+  фактические run/ссылки — на странице GitHub Releases.
 
 ## Стек
 - Rust + gtk4-rs; рендер cairo ImageSurface, BgrA32 (совместим с cairo ARgb32 на LE).
-- RDP: вендоренный IronRDP в third_party/ (pdu, session, connector, graphics).
+- RDP: вендоренный IronRDP в third_party/ (pdu, session, connector, graphics),
+  плюс rdpdr 0.7.0 и rdpsnd 0.9.0 для переадресации папки/принтера.
   ironrdp-core не вендорен (crates.io), реэкспортится через `pub use ironrdp_core::*`.
   **FreeRDP не используется** — только чистый Rust.
-- SSH: libssh2 (crate `ssh2`); SFTP — подсистема SFTP; терминал VTE
-  (динамически) или упрощённый TextView.
+- SSH: libssh2 (crate `ssh2`); SFTP — подсистема SFTP; для root-режима —
+  минимальный SFTP v3 клиент поверх exec-канала `sudo`/`su` + OpenSSH
+  `sftp-server` (src/ui/sftp_root.rs). Терминал VTE (динамически) или TextView.
 - TLS: rustls. NLA/CredSSP: sspi (+ KDC по TCP/UDP/HTTP). Хранение: aes-gcm + argon2.
-- Офлайн-сборка: vendor.tar.zst + packaging/ci/unpack-vendor.sh.
+- Офлайн-сборка: vendor.tar.zst + packaging/ci/unpack-vendor.sh. Новые
+  registry-зависимости не добавлялись: rdpdr/rdpsnd используют уже вендоренные
+  ironrdp-pdu/svc/core, поэтому vendor.tar.zst не пересобирался.
 
 ## Ключевые места кода
 - src/protocols/rdp.rs — соединение, ввод, кадры, CLIPRDR.
   - connect_with(credssp, tls, legacy); security_modes() — лестница попыток.
+  - normalize_rdp_identity() — DOMAIN\user / UPN / отдельный домен.
+  - tls_client_config()/load_system_roots() — проверка TLS по системным корням,
+    явное отключение через RdpOptions::ignore_certificate.
+  - RDPDR/RDPSND подключаются только при redirect_drives/redirect_printers.
   - extract_tls_server_public_key() — DER RSAPublicKey для CredSSP pubKeyAuth.
   - send_key — fast-path. send_mouse/send_wheel — см. решения №1, 6, 7 ниже.
   - write_input_frame → secure_outgoing_frame → queue_input → flush_outgoing.
   - flush_outgoing пишет в нижележащий поток (Framed не реализует io::Write),
     WouldBlock — не ошибка, остаток уходит на следующем шаге.
+- src/protocols/rdp/rdpdr.rs — серверная часть RDPDR: диск Remotix Home
+  (только домашний каталог) и виртуальный PostScript-принтер (spool в
+  data_dir/prints); wire-level unit-тесты.
 - src/ui/rdp_viewer.rs — DrawingArea в Overlay; Motion/GestureClick/Scroll;
-  map_coordinates → rdp_screen::map_point.
+  current_button() для правой кнопки и двойного клика; map_coordinates.
 - src/rdp_screen.rs — ScaleMode (Fit/OneToOne/Stretch), geometry(), map_point().
 - src/protocols/ssh.rs — SshConnection: TCP → kex → auth (agent/ключ/пароль),
   known_hosts, бастион, keepalive.
@@ -45,12 +59,17 @@
   unit-тесты и живые тесты (`#[ignore]`, нужен sshd).
 - src/ui/terminal.rs — поток SSH-сессии (libssh2 в одном потоке), recording,
   keepalive/автопереподключение, интеграция переадресации, split/unsplit.
-- src/ui/main_window.rs — вкладки и TerminalSplit, меню «Терминал», restore.
+- src/ui/main_window.rs — вкладки и TerminalSplit, меню «Терминал», restore,
+  быстрое подключение через ConnectTarget.
 - src/import/ssh_config.rs — импорт ~/.ssh/config в два прохода, ProxyJump.
 - src/models/profile.rs — SshOptions (keepalive, reconnect, forwards),
-  SshForward (parse/render), RdpOptions.
-- src/ui/profile_editor.rs — поля профиля; add_field() раскладывает Grid.
-- src/ui/sftp_tab.rs / sftp_client.rs — SFTP-панели, F5–F8, Tab/Enter/Backspace.
+  SshForward (parse/render), RdpOptions (TLS, drive/printer).
+- src/ui/profile_editor.rs — поля профиля; add_field() раскладывает Grid;
+  все Switch с halign=Start.
+- src/ui/sftp_tab.rs / sftp_client.rs — SFTP-панели, F5–F8 с диалогами,
+  прогресс с throttling, уникальные имена копий, Backend::{Sftp,Root}.
+- src/ui/sftp_root.rs — минимальный SFTP v3 поверх sudo/su; with_handle
+  закрывает дескрипторы даже при ошибке передачи.
 - third_party/ironrdp-session/src/active_stage.rs:
   - process_fastpath_input(image, events) — кодирует ввод И рисует курсор вimage.
   - secure_outgoing_frame: при security == None (TLS/NLA) — no-op.
@@ -107,12 +126,39 @@
 14. **Импорт ~/.ssh/config** — два прохода, чтобы ProxyJump ссылался на Host,
     объявленный ниже. ProxyCommand произвольной формы не исполняется.
     ServerAliveInterval → keepalive; Local/Remote/DynamicForward → forwards.
-15. **SFTP** — работает по подсистеме SFTP и логинится основным SSH-пользователем;
-    режим su-root для файлов НЕ поддержан (см. открытый п. 6). SCP отдельно не
-    реализован — только SFTP.
-16. **RDP-сертификат** — TLS-проверка сейчас отключена всегда
-    (`NoCertificateVerification`), отдельной галочки нет (см. открытый п. 8).
-    При добавлении опции сделать поведение явным и не ломать NLA pubKeyAuth.
+15. **SFTP** — обычный режим работает по подсистеме SFTP и логинится основным
+    SSH-пользователем. Root-режим (su_to_root) — отдельный минимальный SFTP v3
+    клиент поверх exec-канала: `sudo -n`, `sudo -S` или `su -c` запускает
+    штатный OpenSSH `sftp-server`; открывается `/root`. Это не libssh2::Sftp и
+    не самодельный сервер: права и ошибки обрабатывает sftp-server. SCP
+    отдельно не реализован — только SFTP.
+16. **RDP-сертификат** — TLS-проверка включена по умолчанию и идёт по системным
+    корням (`SSL_CERT_FILE`, затем стандартные bundle РЕД ОС/EL). Отключение —
+    только явный per-profile `ignore_certificate`, не глобально. NLA pubKeyAuth
+    не ломается: ключ по-прежнему берётся из TLS-сертификата.
+17. **RDPDR** — один диск (DRIVE_DEVICE_ID=1, «Remotix Home») и один принтер
+    (PRINTER_DEVICE_ID=2, «Remotix Printer»). Диск показывает только
+    home_dir; пути от Windows санитизируются, симлинки за корень отклоняются.
+    Принтер std-only: Create/Write/Close, PostScript в data_dir/prints, лимит
+    размера. RDPDR и RDPSND подключаются вместе (Windows не активирует RDPDR
+    без RDPSND), но только если включена хотя бы одна переадресация.
+18. **Доменный RDP-вход** — `DOMAIN\user` разбирается на домен и логин, UPN
+    остаётся целиком, отдельное поле домена не дублируется. Смешанные формы
+    (`DOMAIN\user@domain`) и конфликт домена с полем — ошибка до подключения.
+19. **Ошибки декодирования RDP** — `SessionError::report()` даёт полную цепочку
+    source; пропускается не более 8 подряд, затем сессия завершается с
+    подробностью. Паника в фоне пишется в журнал RDP, стандартный hook
+    сохраняется (backtrace при RUST_BACKTRACE=1).
+20. **Быстрое подключение** — единый `ConnectTarget::parse` для строки, `--connect`
+    и URI; `host`/`user@host` = SSH:22, схемы ssh/rdp/vnc задают протокол и порт.
+    Совпавший сохранённый профиль даёт пароль/ключ/бастион.
+21. **Мышь RDP** — второй аргумент `GestureClick::pressed/released` — `n_press`,
+    а не кнопка; номер кнопки только `gesture.current_button()`. Иначе правая
+    кнопка и второй клик двойного щелчка уходили как левая/средняя.
+22. **SFTP-копии** — существующие имена не перезаписываются: `(копия)`,
+    `(копия 2)`, …; удалённое сравнение без учёта регистра (Windows SFTP).
+    Прогресс шлётся не чаще 10 раз/с + финальный кадр; передачи потоковые по
+    64 КиБ.
 
 ## CI (.github/workflows/build-rpm.yml)
 - Триггеры: push main, теги v*, workflow_dispatch (input publish_release).
@@ -130,130 +176,125 @@
   cargo-deny на Windows офлайн не видит yanked-статусы — это warning, CI с сетью
   авторитетен.
 
-## Журнал 26.11–01.12.2026
-- `d4bbe314`: RDP-мышь, подсказка RC4/xrdp, автологин, SFTP-вход.
-- `e8352519`: импорт ~/.ssh/config (ProxyJump в два прохода, ServerAliveInterval,
-  forwards), поля SshOptions в профиле, редактор.
-- `3dbe28b3`: ssh_forward.rs (L/R/D, SOCKS5), keepalive, reconnect, split panes,
-  живые тесты, docs, deny RUSTSEC-2026-0620 (AVX-512 не включается на EL9).
-- `694e8ae3`: релиз 1.10.0, версия в Cargo.toml/lock/spec/README, CHANGELOG.
-- CI #138/#139/#140 — success; 350 passed, 6 ignored (на 01.12.2026).
+## Журнал 01–04.12.2026
+- 1.11.0: закрыты все 9 пунктов заказчика от 01.12.2026:
+  - About без ссылки; RDP current_button (правая кнопка/двойной клик);
+    `report()` + panic hook; нормализация доменного логина; быстрое
+    подключение через `ConnectTarget`; root SFTP через sudo/su; F5–F8,
+    диалоги, прогресс и безопасные копии; TLS-проверка + RDPDR диск/принтер;
+    Switch с `halign=Start`.
+- Новые файлы: `src/protocols/rdp/rdpdr.rs`, `src/ui/sftp_root.rs`,
+  `third_party/ironrdp-rdpdr` (0.7.0), `third_party/ironrdp-rdpsnd` (0.9.0).
+- Локальный quality gate (04.12.2026): fmt --check, clippy -D warnings,
+  `cargo test --locked` — 368 passed, 7 ignored; интеграционные
+  `rdp_bitmap_padding` 1/1 и `rdpsec` 8/8; живые L/R/D + SOCKS5 — 3/3;
+  root SFTP — 1/1; `cargo deny check` — advisories/bans/licenses/sources ok.
+- CI #138/#139/#140 (1.10.0) — success; 350 passed, 6 ignored на 01.12.2026.
 
 ## Статус задач
 - [x] 1.9.1: убран TS_SECURITY_HEADER + строгий тест. CI зелёный, релиз опубликован.
 - [x] NLA pubKeyAuth (a0b2822cf): ключ берётся из сертификата сервера.
 - [x] Share Data Header в slow-path (a0b2822cf).
 - [x] CLIPRDR, качество, полный экран (a00e06965).
-- [x] 1.9.3 (2026-11-21): **мышь RDP починена полностью** — программный
-      рендеринг курсора (решение 8) + image_dirty (решение 9) + скрытый
-      локальный курсор (решение 10) + обновлённое оформление. Локальная
-      проверка: cargo test 330/330, clippy -D warnings, fmt --check, скриншоты
-      UI в Xvfb (светлая/Cosmic, диалог профиля). Оформление зафиксировано в
-      CHANGELOG/spec/metainfo. Релиз-подтверждение на живом xrdp — за
-      пользователем.
-- [x] 1.10.0 (01.12.2026): RDP-мышь (оверлей), подсказка RC4, автологин xrdp,
+- [x] 1.9.3 (2026-11-21): мышь RDP, программный курсор, image_dirty,
+      скрытый локальный курсор, оформление.
+- [x] 1.10.0 (01.12.2026): RDP-мышь (оверлей), RC4-подсказка, автологин xrdp,
       SFTP-вход; импорт ~/.ssh/config; L/R/D + SOCKS5; keepalive,
-      автопереподключение; две панели; документация; релиз и RPM.
-      CI: #140 success (тег), #139 success (main).
-- [ ] Открытые пункты заказчика от 01.12.2026 — см. следующий раздел.
-- [ ] Аппаратный курсор GTK (отрисовка PointerBitmap через gdk::Cursor) —
-      возможное будущее улучшение: курсор двигался бы без перерисовки кадра.
-      Сейчас не нужно: программный курсор обновляется в момент ввода.
-- [ ] 10.252.1.66:3389 — ECONNREFUSED: проблема хоста (xrdp не слушает / firewall).
+      автопереподключение; две панели; релиз и RPM. CI #140/#139 success.
+- [x] 1.11.0 (04.12.2026): все 9 пунктов заказчика; см. раздел ниже.
+- [ ] После коммита: push main, зелёный CI, тег v1.11.0, GitHub Release с RPM.
+- [ ] Живая проверка RDP на Windows Server: правая кнопка/двойной клик,
+      доменный администратор, RDPDR-диск и печать. В среде агента Windows-хоста
+      нет; протокол покрыт юнит-тестами.
+- [ ] Аппаратный курсор GTK (PointerBitmap через gdk::Cursor) — будущее
+      улучшение; сейчас программный курсор обновляется в момент ввода.
+- [ ] 10.252.1.66:3389 — ECONNREFUSED: проблема хоста (xrdp не слушает/firewall).
 
-## Открытые пункты заказчика (01.12.2026)
+## Пункты заказчика 01.12.2026 — выполнены в 1.11.0
 
-Источник: `remotix.txt` (замечания после 1.10.0). `[ ]` — не начато.
+Источник: `remotix.txt` (замечания после 1.10.0).
 
-1. [ ] **«О программе»: убрать ссылку на репозиторий, оставить автора.**
-   Заказчик: «в О приложении убрать репозиторий проекта, оставить только автора».
-   `src/app.rs::show_about`: удалить `.website(...)` и `.website_label(...)`
-   (строки ~540–541); авторы уже заданы.
+1. [x] **«О программе»: убрать ссылку на репозиторий, оставить автора.**
+   `src/app.rs::show_about`: удалены `.website(...)` и `.website_label(...)`;
+   остались автор, лицензия и версия.
 
-2. [ ] **RDP на Windows: не работают двойной клик и правая кнопка.**
-   Заказчик: «При подключении по rdp на windows-хосты не работает двойное
-   нажатие мышки, а также правая кнопка мышки».
-   Ввод идёт fast-path MousePdu; `send_mouse`/`mouse_flags` уже умеют RIGHT
-   (кнопка 3 → MOUSE_RIGHT) и DOWN/UP без MOVE. Проверить: приходит ли
-   `GestureClick` для button=3 (`set_button(0)`), не съедает ли событие
-   контекстное меню/жест, отправляется ли MOVE перед DOWN, не теряется ли
-   второй клик серии. Нужен живой Windows-хост и лог отправленных PDU;
-   добавить юнит-тест RIGHT/DOWN/UP и двойную пару.
+2. [x] **RDP на Windows: двойной клик и правая кнопка.**
+   Причина — второй аргумент `GestureClick::pressed/released` это `n_press`,
+   а не номер кнопки. Теперь кнопка берётся из `current_button()`, маппинг
+   вынесен в `gdk_button_bit()`, есть тест RIGHT/LEFT/MIDDLE и игнорирование
+   колеса/боковых кнопок. Живой Windows-хост всё ещё нужен для финальной
+   проверки.
 
-3. [ ] **В логе `decode error` + `/rustc/.../library/core/src/ops/function.rs:250`.**
-   Заказчик: «В логе пишет decode error /rustc/.../library/core/src/ops/function.rs:250».
-   Это место — паника внутри замыкания (`FnOnce::call_once`), а не обязательно
-   декодер. Нужен полный лог с текстом паники и `RUST_BACKTRACE=1`.
-   Смотреть `src/protocols/rdp.rs::run` (decode_errors/rdp_warn) и замыкания
-   таймеров в `rdp_viewer.rs`; проверить границы кадра/курсора.
+3. [x] **Лог `decode error` + `function.rs:250`.**
+   `SessionError::report()` печатает полную цепочку source; классификация
+   `SessionErrorKind::Decode`, пропуск до 8 битых кадров, затем завершение
+   с подробной ошибкой. Добавлен panic hook: место/причина паники попадают
+   в журнал RDP, стандартный backtrace сохраняется.
 
-4. [ ] **Некоторые хосты не пускают под доменным администратором.**
-   Заказчик: «На некоторые хосты не подключается под доменным паролем
-   администратора».
-   Сейчас `Credentials::UsernamePassword { username, password }` + отдельное
-   поле `domain`. Если логин введён как `DOMAIN\user` или `user@domain`, а
-   поле домена пустое/заполнено — NLA может собрать неверный principal.
-   Нормализовать: разбирать `DOMAIN\user`/UPN, не дублировать домен, проверить
-   `INFO_AUTOLOGON`; нужен тест на Windows Server с NLA и RC4.
+4. [x] **Доменный администратор RDP.**
+   `normalize_rdp_identity()` разбирает `DOMAIN\user`, UPN, отдельное поле
+   домена; конфликтующие/смешанные формы отклоняются до NLA. Покрыто
+   тестами down-level/UPN/separate/conflicting/mixed. Нужен живой Windows
+   Server для подтверждения NLA и RC4.
 
-5. [ ] **Быстрое подключение как в Remmina.**
-   Заказчик: «Посмотри как сделано подключение в Remmina, какая технология,
-   и сделай тут тоже легкое быстрое подключение».
-   Remmina = GTK3 + FreeRDP (C) + плагины; у нас осознанно IronRDP (чистый
-   Rust), FreeRDP не используется. Не менять RDP-движок; улучшать UX: строка
-   `user@host`, URI `ssh://`/`rdp://`, выбор протокола/порта, недавние.
-   Текущий `quick_entry` понимает только `user@host` (SSH) — расширить и
-   переиспользовать `connect_target`/`--connect`.
+5. [x] **Быстрое подключение как в Remmina.**
+   Без FreeRDP: строка понимает `host`, `user@host`, URI `ssh://`, `rdp://`,
+   `vnc://`, порт и IPv6. Используется общий `ConnectTarget::parse` /
+   `connect_target`; совпавший профиль даёт сохранённые пароль/ключ/бастион.
+   `quick_profile` удалён.
 
-6. [ ] **SFTP при двухступенчатом входе (local → su → root).**
-   Заказчик: «SFTP работает по принципу если в ssh-подключниях прописан
-   локальный пароль? А если у меня сначала под локальным заходишь а затем еще
-   root пароль нужен, потому что иначе файлы нельзя перекидывать».
-   Сейчас SFTP логинится основным SSH-пользователем и не выполняет `su`.
-   Файлы root недоступны, если у local-пользователя нет прав. Варианты:
-   отдельный root-профиль/ключ; `sudo`-обёртка sftp-server через exec-канал
-   (сложно: пароль sudo до старта SFTP); NOPASSWD; изменить права. Решение
-   принять с заказчиком; в UI явно писать, какой пользователь у SFTP.
+6. [x] **SFTP при входе local → su → root.**
+   `src/ui/sftp_root.rs` — минимальный SFTP v3 клиент поверх exec-канала;
+   `sudo -n`, `sudo -S` или `su -c` запускает OpenSSH `sftp-server`, панель
+   открывается в `/root`. `SftpPanel` получил `Backend::{Sftp,Root}`;
+   root-дескрипторы закрываются через `with_handle` даже при ошибке.
+   Живой тест `root_sftp_reaches_root_directory` проходит.
 
-7. [ ] **SFTP: навигация и статус копирования как в Far/MC.**
-   Заказчик: «в SFTP-подключении нет горячих клавиш, нет навигации, как
-   допустим в обычных командерах, чтобы при копировании было видно статус
-   как в far, mc».
-   F5–F8/Tab/Enter/Backspace уже есть, но F6/F7 создают `<name>.renamed` и
-   `new-folder` без диалога; копирование не показывает прогресс/очередь/ошибки,
-   нет подтверждения перезаписи. Добавить диалоги имени, прогресс-бар/статус
-   (байты, скорость, текущий файл), очередь и overwrite-политику.
-   Смотреть `src/ui/sftp_tab.rs`, `ToSftp`/`ToUi`, `sftp_client.rs`.
+7. [x] **SFTP: навигация и статус копирования как в Far/MC.**
+   F5–F8, Tab/Enter/Backspace, Ctrl+R/C/V/Delete; F6/F7 — диалоги имени,
+   F8 и перезапись — подтверждение. Прогресс с именем файла, процентами и
+   байтами, throttling 10 Гц + финал; передачи потоковые по 64 КиБ.
+   Копии не перезаписываются: `(копия)`, `(копия 2)`, …; удалённое сравнение
+   без учёта регистра (ASCII и кириллица).
 
-8. [ ] **FreeRDP-совместимые функции RDP.**
-   Заказчик: «Какая версия freerdp используется? кнопка или галочка
-   Игнорировать сертификат, нужен проброс домашней папки, подключение
-   принтера, то есть там откуда я запускаю remotix установлены принтеры,
-   должен пробросить эти принтеры, как в программе FreeRDP».
-   FreeRDP не используется (IronRDP). `redirect_drives`/`redirect_printers`
-   в RdpOptions импортируются из Remmina/.rdp, но в соединении НЕ реализованы:
-   нужен RDPDR (static virtual channel) + printer/drive PDUs — крупная задача.
-   «Игнорировать сертификат»: TLS-проверка уже отключена всегда
-   (`NoCertificateVerification`); галочки нет. Сделать опцию явной (решить,
-   проверять ли по умолчанию) и не ломать NLA pubKeyAuth. Проброс домашней
-   папки = drive redirection (RDPDR), принтеры = printer redirection; без
-   RDPDR это не «включить флагом».
+8. [x] **FreeRDP-совместимые функции RDP.**
+   FreeRDP не добавлен. TLS-проверка включена по умолчанию по системным
+   корням, отключение — явный per-profile `ignore_certificate`. RDPDR 0.7.0
+   и RDPSND 0.9.0 вендорены: диск «Remotix Home» (только home_dir) и
+   виртуальный PostScript-принтер «Remotix Printer» (spool в data_dir/prints).
+   Каналы подключаются только при включённой переадресации.
 
-9. [ ] **Широкие растянутые переключатели в редакторе профиля.**
-   Заказчик: «Ползунки Авто-переподключение, разрешить незащищенный RDP и тд
-   широкие растянутые».
-   `GtkSwitch` в `add_field` попадает в Grid-колонку с fill и растягивается.
-   Задать `set_halign(Align::Start)`/`set_valign(Align::Center)` для
-   `auto_reconnect`, `legacy_rdp`, `su_to_root` и остальных Switch; проверить
-   скриншотом в Xvfb.
+9. [x] **Широкие растянутые переключатели.**
+   У всех `GtkSwitch` (auto_reconnect, legacy_rdp, su_to_root, certificate,
+   drives, printers) выставлен `halign=Start`; раскладка проверена скриншотом
+   в Xvfb (SSH и RDP режимы).
+
+## Ограничения 1.11.0
+- RDPDR проверен wire-level юнит-тестами; живой Windows Server и реальные
+  принт-серверы в среде агента недоступны. Пробрасывается один домашний
+  каталог и один виртуальный PostScript-принтер; задания не отправляются на
+  локальные принтеры автоматически, съёмные носители не пробрасываются.
+- RDPDR volume information отдаёт статическую ёмкость (1 ТиБ / 512 ГиБ
+  свободно), а не реальную статистику ФС. Lock/notify завершаются
+  `EmptyResponse`; поведение с конкретными Windows не проверено.
+- Root SFTP требует OpenSSH `sftp-server` и настроенного `sudo`/`su`; на
+  нестандартных серверах возможны ограничения. Пароль root хранится
+  зашифрованным в профиле.
+- `NoopRdpsndBackend` объявляет ноль аудиоформатов; звук RDP не проверялся.
+- Новые rdpdr/rdpsnd используют edition 2024 и заявляют rust-version 1.88;
+  фактическая сборка проверена на Rust 1.99.1 (EL9 CI использует свой rustc).
+- FreeRDP по-прежнему не используется; RDP остаётся на IronRDP.
 
 ## Ограничения среды агента
 
-### Текущая среда (01.12.2026)
+### Текущая среда (04.12.2026)
 - Хост Windows, репозиторий `C:\Users\U\Documents\Проект по умолчанию\remotix`.
-  Docker Desktop на 01.12.2026 не был запущен; Linux-сборка/тесты выполняются
-  в контейнере `remotix-live` (репозиторий в `/work`). Если контейнера нет —
-  создать заново, поставить libgtk-4-dev/libssl-dev и распаковать vendor.
+  Linux-сборка/тесты выполняются в контейнере `remotix-live` (репозиторий в
+  `/work`). Если контейнера нет — создать заново, поставить
+  libgtk-4-dev/libssl-dev и распаковать vendor.
+- После перезапуска Docker Desktop контейнер мог остановиться (exit 137), а
+  sshd внутри — не подняться. Запуск:
+  `docker start remotix-live` и `/usr/sbin/sshd -p 2222` (в контейнере).
 - Локально на Windows работают `cargo fmt --check` и
   `cargo metadata --no-deps --locked --offline`; полноценная сборка требует
   Linux + GTK4.
@@ -267,12 +308,14 @@
   cargo clippy --locked --all-targets -- -D warnings
   cargo test --locked
   REMOTIX_SSH_TEST_USER=tester REMOTIX_SSH_TEST_PASSWORD=secret \
-    cargo test --locked -- --ignored ssh_forward::live_tests
-  cargo deny check
+    cargo test --locked --bin remotix ssh_forward::live_tests -- --ignored
+  REMOTIX_TEST_ROOT_PASSWORD=rootsecret \
+    cargo test --locked --bin remotix root_sftp_reaches_root_directory -- --ignored
+  PATH=/tmp/cargo-deny/bin:$PATH cargo deny check
   ```
 - `cargo-deny` на Windows офлайн не видит yanked-статусы — это warning, а не
   ошибка; авторитетен CI с сетью.
-- `gh` не установлен. GitHub API — через токен из `git credential fill`
+- `gh` может отсутствовать. GitHub API — через токен из `git credential fill`
   (`protocol=https`, `host=github.com`); токен не печатать. Релиз и ассеты
   создаёт tag-пайплайн; release notes можно заранее создать/поправить API.
 - Старые заметки про локальный rustc/GTK/Xvfb (если Docker недоступен):

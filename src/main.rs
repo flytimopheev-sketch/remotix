@@ -68,6 +68,7 @@ fn main() -> gtk4::glib::ExitCode {
     // Каталог данных (~/.local/share/remotix) должен существовать до
     // открытия базы данных.
     config::init_dirs();
+    logging::install_panic_hook();
 
     let app = gtk4::Application::builder()
         .application_id("ru.redos.Remotix")

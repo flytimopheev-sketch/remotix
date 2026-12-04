@@ -1691,6 +1691,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-rdpdr"
+version = "0.7.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironrdp-core",
+ "ironrdp-error",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdpsnd"
+version = "0.9.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironrdp-core",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
 name = "ironrdp-session"
 version = "0.11.0"
 dependencies = [
@@ -2519,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "remotix"
-version = "1.10.0"
+version = "1.11.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
@@ -2534,6 +2557,8 @@ dependencies = [
  "ironrdp-echo",
  "ironrdp-graphics",
  "ironrdp-pdu",
+ "ironrdp-rdpdr",
+ "ironrdp-rdpsnd",
  "ironrdp-session",
  "ironrdp-svc",
  "libloading",

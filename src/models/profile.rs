@@ -62,6 +62,11 @@ pub struct RdpOptions {
     /// этот режим не защищает от подмены сервера и считается устаревшим.
     #[serde(default)]
     pub allow_legacy_security: bool,
+    /// Не проверять TLS-сертификат RDP-сервера. По умолчанию выключено:
+    /// сертификат проверяется по системным корневым центрам. Включайте для
+    /// самоподписанных сертификатов в доверенной сети.
+    #[serde(default)]
+    pub ignore_certificate: bool,
 }
 
 fn default_color_depth() -> u32 {
@@ -87,6 +92,7 @@ impl Default for RdpOptions {
             clipboard_from_remote: true,
             nla: true,
             allow_legacy_security: false,
+            ignore_certificate: false,
         }
     }
 }

@@ -1,7 +1,12 @@
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use secrecy::ExposeSecret;
+
 use crate::models::Profile;
+
+use super::sftp_root::RootSftp;
 
 /// Запись каталога (файл или подкаталог).
 #[derive(Clone, Debug, PartialEq)]
@@ -16,11 +21,20 @@ pub struct Entry {
     pub modified: i64,
 }
 
+/// Чем читать удалённую файловую систему.
+enum Backend {
+    /// Обычная подсистема SFTP от имени вошедшего пользователя.
+    Sftp(ssh2::Sftp),
+    /// `sftp-server`, запущенный через `sudo`/`su` от root.
+    Root(RootSftp),
+}
+
 /// Двухпанельный SFTP-клиент (данные для отображения в GTK4-окне).
 pub struct SftpPanel {
     pub local_dir: PathBuf,
     pub remote_dir: String,
     session: Option<ssh2::Session>,
+    backend: Option<Backend>,
     /// Кэш «объект является каталогом» для серверов, которые не присылают
     /// тип объекта в атрибутах (`S_IFDIR`). Сбрасывается при смене каталога.
     dir_cache: HashMap<String, bool>,
@@ -48,23 +62,57 @@ impl SftpPanel {
         let session =
             crate::protocols::ssh::connect_session_with(profile, &username, bastion, host_key)?;
 
+        // Если включён вход под root, поднимаем отдельный sftp-server через
+        // sudo/su. Обычная подсистема SFTP всегда работает от вошедшего
+        // пользователя, поэтому /root через неё недоступен.
+        let mut backend = if profile.ssh_options.su_to_root {
+            let root_password = profile
+                .root_password
+                .as_ref()
+                .map(|p| p.expose_secret())
+                .filter(|p| !p.is_empty());
+            Backend::Root(RootSftp::connect(&session, root_password)?)
+        } else {
+            Backend::Sftp(session.sftp().map_err(|e| e.to_string())?)
+        };
+
         // Начальный каталог — абсолютный путь домашнего каталога пользователя.
         // Относительные пути сервер SFTP разрешает от своего рабочего
         // каталога, который не обязательно совпадает с домашним, поэтому
         // дальше работаем только с абсолютными путями.
-        let remote_dir = {
-            let sftp = session.sftp().map_err(|e| e.to_string())?;
-            sftp.realpath(Path::new("."))
+        let remote_dir = match &mut backend {
+            Backend::Sftp(sftp) => sftp
+                .realpath(Path::new("."))
                 .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "/".to_string())
+                .unwrap_or_else(|_| "/".to_string()),
+            Backend::Root(root) => root
+                .realpath("/root")
+                .unwrap_or_else(|_| "/root".to_string()),
         };
 
         Ok(Self {
             local_dir: crate::config::home_dir(),
             remote_dir,
             session: Some(session),
+            backend: Some(backend),
             dir_cache: HashMap::new(),
         })
+    }
+
+    fn sftp(&mut self) -> Result<&ssh2::Sftp, String> {
+        match self.backend.as_mut() {
+            Some(Backend::Sftp(sftp)) => Ok(sftp),
+            Some(Backend::Root(_)) => Err("операция доступна только в обычном SFTP".to_string()),
+            None => Err("SFTP-сессия не открыта".to_string()),
+        }
+    }
+
+    fn root(&mut self) -> Result<&mut RootSftp, String> {
+        match self.backend.as_mut() {
+            Some(Backend::Root(root)) => Ok(root),
+            Some(Backend::Sftp(_)) => Err("root-режим SFTP не включён".to_string()),
+            None => Err("SFTP-сессия не открыта".to_string()),
+        }
     }
 
     /// Отправляет keepalive, если libssh2 считает, что пора.
@@ -141,51 +189,59 @@ impl SftpPanel {
     /// режиму ошибочно объявляла каталог файлом.
     pub fn cd(&mut self, path: &str) -> Result<(), String> {
         let full = self.resolve(path);
-        let sftp = self
-            .session
-            .as_mut()
-            .unwrap()
-            .sftp()
-            .map_err(|e| e.to_string())?;
 
-        let mut target = full.clone();
-        let mut opened = sftp.opendir(Path::new(&target)).is_ok();
-        if !opened && full != path {
-            // Запасной вариант: сервер мог разрешить путь относительно
-            // своего рабочего каталога.
-            if sftp.opendir(Path::new(path)).is_ok() {
-                target = path.to_string();
-                opened = true;
-            }
-        }
-        if !opened {
-            // Различаем «это файл» и «каталог недоступен», чтобы сообщение
-            // было понятным.
-            if let Ok(stat) = sftp.stat(Path::new(&full)) {
-                let is_file = stat
-                    .perm
-                    .map(|mode| {
-                        let kind = mode & 0o170000;
-                        kind != 0 && kind != 0o040000
-                    })
-                    .unwrap_or(false);
-                if is_file {
+        let target = match self.backend.as_mut() {
+            Some(Backend::Root(root)) => {
+                let real = root.realpath(&full).or_else(|_| root.realpath(path))?;
+                let stat = root.stat(&real)?;
+                if !stat.is_dir() {
                     return Err(format!("{full} — не каталог"));
                 }
+                real
             }
-            return Err(format!("не удалось открыть каталог {full}"));
-        }
+            Some(Backend::Sftp(sftp)) => {
+                let mut target = full.clone();
+                let mut opened = sftp.opendir(Path::new(&target)).is_ok();
+                if !opened && full != path {
+                    // Запасной вариант: сервер мог разрешить путь относительно
+                    // своего рабочего каталога.
+                    if sftp.opendir(Path::new(path)).is_ok() {
+                        target = path.to_string();
+                        opened = true;
+                    }
+                }
+                if !opened {
+                    // Различаем «это файл» и «каталог недоступен», чтобы
+                    // сообщение было понятным.
+                    if let Ok(stat) = sftp.stat(Path::new(&full)) {
+                        let is_file = stat
+                            .perm
+                            .map(|mode| {
+                                let kind = mode & 0o170000;
+                                kind != 0 && kind != 0o040000
+                            })
+                            .unwrap_or(false);
+                        if is_file {
+                            return Err(format!("{full} — не каталог"));
+                        }
+                    }
+                    return Err(format!("не удалось открыть каталог {full}"));
+                }
 
-        // Канонический путь: корректно обрабатываем «..» и символические
-        // ссылки, чтобы дальнейшие переходы строились от реального каталога.
-        if let Ok(real) = sftp.realpath(Path::new(&target)) {
-            let real = real.to_string_lossy().into_owned();
-            if !real.is_empty() {
-                target = real;
+                // Канонический путь: корректно обрабатываем «..» и
+                // символические ссылки, чтобы дальнейшие переходы строились
+                // от реального каталога.
+                if let Ok(real) = sftp.realpath(Path::new(&target)) {
+                    let real = real.to_string_lossy().into_owned();
+                    if !real.is_empty() {
+                        target = real;
+                    }
+                }
+                target
             }
-        }
+            None => return Err("SFTP-сессия не открыта".to_string()),
+        };
 
-        drop(sftp);
         self.remote_dir = target;
         self.dir_cache.clear();
         Ok(())
@@ -204,19 +260,19 @@ impl SftpPanel {
 
     /// Список файлов удалённого каталога.
     pub fn remote_list(&mut self) -> Result<Vec<Entry>, String> {
+        if let Some(Backend::Root(root)) = self.backend.as_mut() {
+            return root.list_dir(&self.remote_dir);
+        }
+
         let mut out: Vec<Entry> = Vec::new();
         // Объекты, тип которых сервер не сообщил: проверим их отдельно.
         let mut unknown: Vec<(usize, String)> = Vec::new();
+        let remote_dir = self.remote_dir.clone();
 
         {
-            let sftp = self
-                .session
-                .as_mut()
-                .unwrap()
-                .sftp()
-                .map_err(|e| e.to_string())?;
+            let sftp = self.sftp()?;
             for entry in sftp
-                .readdir(Path::new(&self.remote_dir))
+                .readdir(Path::new(&remote_dir))
                 .map_err(|e| e.to_string())?
             {
                 let (path, stat) = entry;
@@ -247,24 +303,26 @@ impl SftpPanel {
         // возможности его открыть. Результат кэшируем, чтобы не делать
         // лишних запросов при каждом обновлении списка.
         if !unknown.is_empty() {
-            let sftp = self
-                .session
-                .as_mut()
-                .unwrap()
-                .sftp()
-                .map_err(|e| e.to_string())?;
-            for (idx, full) in unknown {
-                let is_dir = match self.dir_cache.get(&full) {
-                    Some(cached) => *cached,
-                    None => {
-                        let probe = sftp.opendir(Path::new(&full)).is_ok();
-                        self.dir_cache.insert(full, probe);
-                        probe
+            let cache = self.dir_cache.clone();
+            let mut probes = Vec::new();
+            {
+                let sftp = self.sftp()?;
+                for (idx, full) in unknown {
+                    let is_dir = match cache.get(&full) {
+                        Some(cached) => *cached,
+                        None => {
+                            let probe = sftp.opendir(Path::new(&full)).is_ok();
+                            probes.push((full, probe));
+                            probe
+                        }
+                    };
+                    if let Some(entry) = out.get_mut(idx) {
+                        entry.is_dir = is_dir;
                     }
-                };
-                if let Some(entry) = out.get_mut(idx) {
-                    entry.is_dir = is_dir;
                 }
+            }
+            for (full, probe) in probes {
+                self.dir_cache.insert(full, probe);
             }
         }
 
@@ -279,100 +337,184 @@ impl SftpPanel {
 
     /// Загрузка файла на сервер.
     pub fn upload(&mut self, local: &Path, remote_name: &str) -> Result<(), String> {
-        let data = std::fs::read(local).map_err(|e| e.to_string())?;
-        let sftp = self
-            .session
-            .as_mut()
-            .unwrap()
-            .sftp()
-            .map_err(|e| e.to_string())?;
+        self.upload_with_progress(local, remote_name, &mut |_, _| {})
+    }
+
+    /// Загрузка с отчётом о прогрессе (байты передано / всего).
+    pub fn upload_with_progress(
+        &mut self,
+        local: &Path,
+        remote_name: &str,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), String> {
         let remote = Path::new(&self.remote_dir).join(remote_name);
-        let mut file = sftp.create(&remote).map_err(|e| e.to_string())?;
-        use std::io::Write;
-        file.write_all(&data).map_err(|e| e.to_string())?;
-        Ok(())
+        match self.backend.as_mut() {
+            Some(Backend::Root(root)) => root.upload(local, &remote.to_string_lossy(), progress),
+            Some(Backend::Sftp(sftp)) => {
+                let total = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+                let mut input = std::fs::File::open(local)
+                    .map_err(|e| format!("открытие {}: {e}", local.display()))?;
+                let mut output = sftp
+                    .create(&remote)
+                    .map_err(|e| format!("создание {remote_name}: {e}"))?;
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut done = 0u64;
+                loop {
+                    let n = input
+                        .read(&mut buf)
+                        .map_err(|e| format!("чтение {}: {e}", local.display()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    output
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("запись {remote_name}: {e}"))?;
+                    done = done.saturating_add(n as u64);
+                    progress(done, total);
+                }
+                Ok(())
+            }
+            None => Err("SFTP-сессия не открыта".to_string()),
+        }
     }
 
     /// Скачивание файла с сервера.
     pub fn download(&mut self, remote_name: &str, local: &Path) -> Result<(), String> {
-        let sftp = self
-            .session
-            .as_mut()
-            .unwrap()
-            .sftp()
-            .map_err(|e| e.to_string())?;
+        self.download_with_progress(remote_name, local, &mut |_, _| {})
+    }
+
+    /// Скачивание с отчётом о прогрессе.
+    pub fn download_with_progress(
+        &mut self,
+        remote_name: &str,
+        local: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), String> {
         let remote = Path::new(&self.remote_dir).join(remote_name);
-        let mut file = sftp.open(&remote).map_err(|e| e.to_string())?;
-        use std::io::Read;
-        let mut data = Vec::new();
-        file.read_to_end(&mut data).map_err(|e| e.to_string())?;
-        std::fs::write(local, data).map_err(|e| e.to_string())?;
-        Ok(())
+        match self.backend.as_mut() {
+            Some(Backend::Root(root)) => root.download(&remote.to_string_lossy(), local, progress),
+            Some(Backend::Sftp(sftp)) => {
+                let total = sftp.stat(&remote).ok().and_then(|s| s.size).unwrap_or(0);
+                let mut input = sftp
+                    .open(&remote)
+                    .map_err(|e| format!("открытие {remote_name}: {e}"))?;
+                let mut output = std::fs::File::create(local)
+                    .map_err(|e| format!("создание {}: {e}", local.display()))?;
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut done = 0u64;
+                loop {
+                    let n = input
+                        .read(&mut buf)
+                        .map_err(|e| format!("чтение {remote_name}: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    output
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("запись {}: {e}", local.display()))?;
+                    done = done.saturating_add(n as u64);
+                    progress(done, total);
+                }
+                Ok(())
+            }
+            None => Err("SFTP-сессия не открыта".to_string()),
+        }
     }
 
     /// Создание папки на сервере.
     pub fn mkdir(&mut self, name: &str) -> Result<(), String> {
-        let sftp = self
-            .session
-            .as_mut()
-            .unwrap()
-            .sftp()
-            .map_err(|e| e.to_string())?;
-        sftp.mkdir(&Path::new(&self.remote_dir).join(name), 0o755)
-            .map_err(|e| e.to_string())
+        let path = Path::new(&self.remote_dir).join(name);
+        match self.backend.as_mut() {
+            Some(Backend::Root(root)) => root.mkdir(&path.to_string_lossy()),
+            Some(Backend::Sftp(sftp)) => sftp
+                .mkdir(&path, 0o755)
+                .map_err(|e| format!("создание {name}: {e}")),
+            None => Err("SFTP-сессия не открыта".to_string()),
+        }
     }
 
     /// Переименование объекта на сервере.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
-        let sftp = self
-            .session
-            .as_mut()
-            .unwrap()
-            .sftp()
-            .map_err(|e| e.to_string())?;
-        sftp.rename(
-            &Path::new(&self.remote_dir).join(from),
-            &Path::new(&self.remote_dir).join(to),
-            None,
-        )
-        .map_err(|e| e.to_string())
+        let src = Path::new(&self.remote_dir).join(from);
+        let dst = Path::new(&self.remote_dir).join(to);
+        match self.backend.as_mut() {
+            Some(Backend::Root(root)) => {
+                root.rename(&src.to_string_lossy(), &dst.to_string_lossy())
+            }
+            Some(Backend::Sftp(sftp)) => sftp
+                .rename(&src, &dst, None)
+                .map_err(|e| format!("переименование {from}: {e}")),
+            None => Err("SFTP-сессия не открыта".to_string()),
+        }
     }
 
     /// Удаление объекта на сервере.
     pub fn remove(&mut self, name: &str) -> Result<(), String> {
-        let sftp = self
-            .session
-            .as_mut()
-            .unwrap()
-            .sftp()
-            .map_err(|e| e.to_string())?;
-        sftp.unlink(&Path::new(&self.remote_dir).join(name))
-            .map_err(|e| e.to_string())
+        let path = Path::new(&self.remote_dir).join(name);
+        match self.backend.as_mut() {
+            Some(Backend::Root(root)) => root.remove(&path.to_string_lossy()),
+            Some(Backend::Sftp(sftp)) => {
+                let is_dir = sftp
+                    .lstat(&path)
+                    .ok()
+                    .and_then(|s| s.perm)
+                    .map(|mode| (mode & 0o170000) == 0o040000)
+                    .unwrap_or(false);
+                if is_dir {
+                    sftp.rmdir(&path)
+                        .map_err(|e| format!("удаление {name}: {e}"))
+                } else {
+                    sftp.unlink(&path)
+                        .map_err(|e| format!("удаление {name}: {e}"))
+                }
+            }
+            None => Err("SFTP-сессия не открыта".to_string()),
+        }
     }
 
     /// Копирование файла на сервере (в пределах текущего каталога).
     pub fn copy(&mut self, from: &str, to: &str) -> Result<(), String> {
-        use std::io::{Read, Write};
+        self.copy_with_progress(from, to, &mut |_, _| {})
+    }
 
-        let sftp = self
-            .session
-            .as_mut()
-            .unwrap()
-            .sftp()
-            .map_err(|e| e.to_string())?;
+    /// Копирование с отчётом о прогрессе.
+    pub fn copy_with_progress(
+        &mut self,
+        from: &str,
+        to: &str,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), String> {
         let src = Path::new(&self.remote_dir).join(from);
         let dst = Path::new(&self.remote_dir).join(to);
-        let mut data = Vec::new();
-        sftp.open(&src)
-            .map_err(|e| format!("не удалось прочитать {from}: {e}"))?
-            .read_to_end(&mut data)
-            .map_err(|e| format!("не удалось прочитать {from}: {e}"))?;
-        let mut file = sftp
-            .create(&dst)
-            .map_err(|e| format!("не удалось создать {to}: {e}"))?;
-        file.write_all(&data)
-            .map_err(|e| format!("не удалось записать {to}: {e}"))?;
-        Ok(())
+        match self.backend.as_mut() {
+            Some(Backend::Root(root)) => {
+                root.copy(&src.to_string_lossy(), &dst.to_string_lossy(), progress)
+            }
+            Some(Backend::Sftp(sftp)) => {
+                let total = sftp.stat(&src).ok().and_then(|s| s.size).unwrap_or(0);
+                let mut input = sftp.open(&src).map_err(|e| format!("чтение {from}: {e}"))?;
+                let mut output = sftp
+                    .create(&dst)
+                    .map_err(|e| format!("создание {to}: {e}"))?;
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut done = 0u64;
+                loop {
+                    let n = input
+                        .read(&mut buf)
+                        .map_err(|e| format!("чтение {from}: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    output
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("запись {to}: {e}"))?;
+                    done = done.saturating_add(n as u64);
+                    progress(done, total);
+                }
+                Ok(())
+            }
+            None => Err("SFTP-сессия не открыта".to_string()),
+        }
     }
 }
 
@@ -556,6 +698,7 @@ mod tests {
             local_dir: PathBuf::from("/tmp"),
             remote_dir: "C:/Users/tester".to_string(),
             session: None,
+            backend: None,
             dir_cache: HashMap::new(),
         };
         assert_eq!(panel.resolve("C:/"), "C:/");
@@ -567,10 +710,72 @@ mod tests {
             local_dir: PathBuf::from("/tmp"),
             remote_dir: "/home/tester".to_string(),
             session: None,
+            backend: None,
             dir_cache: HashMap::new(),
         };
         assert_eq!(unix.resolve("/"), "/");
         assert_eq!(unix.resolve("/etc"), "/etc");
         assert_eq!(unix.resolve("docs"), "/home/tester/docs");
+    }
+
+    /// Живой тест root-режима: `su -c sftp-server` и доступ к `/root`.
+    ///
+    /// Запускается вручную с паролем root:
+    /// `REMOTIX_TEST_ROOT_PASSWORD=... cargo test -- --ignored root_sftp`.
+    #[test]
+    #[ignore = "нужен sshd на 127.0.0.1:2222 и пароль root в REMOTIX_TEST_ROOT_PASSWORD"]
+    fn root_sftp_reaches_root_directory() {
+        if std::net::TcpStream::connect("127.0.0.1:2222").is_err() {
+            eprintln!("SSH-сервер на 127.0.0.1:2222 недоступен — тест пропущен");
+            return;
+        }
+        let Ok(root_password) = std::env::var("REMOTIX_TEST_ROOT_PASSWORD") else {
+            eprintln!("REMOTIX_TEST_ROOT_PASSWORD не задан — тест пропущен");
+            return;
+        };
+
+        let known_hosts = TempKnownHosts(std::env::temp_dir().join(format!(
+            "remotix-sftp-root-known-hosts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        )));
+        let host_key = HostKeyConfig {
+            known_hosts: known_hosts.0.clone(),
+            accept_new: true,
+            verifier: None,
+        };
+        let mut profile = test_profile();
+        profile.ssh_options.su_to_root = true;
+        profile.root_password = Some(SecretString::from(root_password));
+
+        let mut panel =
+            SftpPanel::new_with_host_key(&profile, None, &host_key).expect("root SFTP через su");
+        assert_eq!(panel.remote_path(), "/root");
+
+        let dir = format!("remotix-test-{}", std::process::id());
+        panel.mkdir(&dir).expect("создание каталога в /root");
+        panel.cd(&dir).expect("вход в каталог /root");
+        assert!(panel.remote_path().ends_with(&dir));
+
+        let local = std::env::temp_dir().join(format!("{dir}.txt"));
+        std::fs::write(&local, b"root sftp").expect("временный файл");
+        panel.upload(&local, "probe.txt").expect("загрузка в /root");
+        let downloaded = std::env::temp_dir().join(format!("{dir}.down"));
+        panel
+            .download("probe.txt", &downloaded)
+            .expect("скачивание из /root");
+        assert_eq!(
+            std::fs::read(&downloaded).expect("прочитанный файл"),
+            b"root sftp"
+        );
+        panel.remove("probe.txt").expect("удаление файла");
+        panel.cd_up().expect("выход из каталога");
+        panel.remove(&dir).expect("удаление каталога");
+
+        let _ = std::fs::remove_file(local);
+        let _ = std::fs::remove_file(downloaded);
     }
 }

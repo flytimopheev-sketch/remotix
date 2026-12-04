@@ -1,4 +1,5 @@
 mod cliprdr;
+mod rdpdr;
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -11,7 +12,10 @@ use secrecy::ExposeSecret;
 use crate::models::Profile;
 use crate::protocols::Connection;
 use cliprdr::{ClipboardEvent, CliprdrClient};
+use ironrdp_rdpdr::Rdpdr;
+use ironrdp_rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp_svc::{SvcMessage, SvcProcessorMessages};
+use rdpdr::{FileRedirectionBackend, DRIVE_DEVICE_ID, DRIVE_NAME, PRINTER_DEVICE_ID, PRINTER_NAME};
 
 /// Общий дедлайн на TCP-подключение к RDP-серверу.
 const RDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -188,7 +192,9 @@ const MAX_KDC_RESPONSE: usize = 4 * 1024 * 1024;
 /// Он нужен для Kerberos: KDC-запросы уходят по TCP/UDP либо через KDC-прокси
 /// (HTTP/HTTPS, MS-KKDCP). В KDC-прокси запрос передаётся **в теле** POST,
 /// а ответ читается из тела; `Authorization: Negotiate` здесь не используется.
-struct RdpNetworkClient;
+struct RdpNetworkClient {
+    ignore_certificate: bool,
+}
 
 impl ironrdp_connector::sspi::network_client::NetworkClient for RdpNetworkClient {
     fn send(
@@ -218,6 +224,7 @@ impl ironrdp_connector::sspi::network_client::NetworkClient for RdpNetworkClient
                     &target,
                     &request.data,
                     request.protocol == NetworkProtocol::Https,
+                    self.ignore_certificate,
                 )
             }
         };
@@ -300,6 +307,7 @@ fn send_kdc_http(
     target: &str,
     data: &[u8],
     tls: bool,
+    ignore_certificate: bool,
 ) -> Result<Vec<u8>, String> {
     let tcp = tcp_connect(host, port, RDP_CONNECT_TIMEOUT)
         .map_err(|e| format!("KDC-прокси {host}:{port}: {e}"))?;
@@ -309,11 +317,7 @@ fn send_kdc_http(
         .map_err(|e| format!("KDC-прокси {host}:{port}: тайм-аут записи: {e}"))?;
 
     if tls {
-        let mut config = rustls::client::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-            .with_no_client_auth();
-        config.resumption = rustls::client::Resumption::disabled();
+        let config = tls_client_config(ignore_certificate)?;
         let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
             .map_err(|e| format!("некорректное имя KDC-прокси {host}: {e}"))?;
         let client = rustls::ClientConnection::new(Arc::new(config), server_name)
@@ -537,6 +541,96 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
     }
 }
 
+/// Создаёт TLS-конфигурацию для RDP и KDC-прокси.
+///
+/// При `ignore_certificate = false` проверяет цепочку по системным корневым
+/// сертификатам. Раньше проверка была отключена всегда, то есть RDP-сессия
+/// молча принимала любой сертификат. Теперь это явная опция профиля.
+fn tls_client_config(ignore_certificate: bool) -> Result<rustls::ClientConfig, String> {
+    let builder = rustls::ClientConfig::builder();
+    let mut config = if ignore_certificate {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+            .with_no_client_auth()
+    } else {
+        let roots = load_system_roots();
+        if roots.is_empty() {
+            return Err(
+                "не найдены системные корневые сертификаты для проверки TLS. \
+                 Установите ca-certificates или включите в профиле \
+                 «Не проверять сертификат RDP-сервера»"
+                    .to_string(),
+            );
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+
+    // Поддержка SSLKEYLOGFILE для отладки (Wireshark).
+    config.key_log = Arc::new(rustls::KeyLogFile::new());
+    // CredSSP не поддерживает TLS session resumption — отключаем.
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(config)
+}
+
+/// Загружает корневые сертификаты из стандартных файлов Linux.
+///
+/// RED OS и совместимые дистрибутивы держат CA bundle в одном из этих путей.
+/// `SSL_CERT_FILE` имеет приоритет — это удобно для корпоративного CA.
+fn load_system_roots() -> rustls::RootCertStore {
+    let mut store = rustls::RootCertStore::empty();
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(path) = std::env::var_os("SSL_CERT_FILE") {
+        paths.push(path.into());
+    }
+    for path in [
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/pki/tls/cacert.pem",
+        "/etc/ssl/cert.pem",
+    ] {
+        paths.push(path.into());
+    }
+
+    for path in paths {
+        let Ok(pem) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for cert in pem_certificates(&pem) {
+            // Один битый сертификат в bundle не должен ломать остальные.
+            let _ = store.add(cert);
+        }
+    }
+    store
+}
+
+/// Извлекает DER-сертификаты из PEM-блока.
+fn pem_certificates(pem: &str) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    use base64::Engine as _;
+
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+
+    let mut certs = Vec::new();
+    let mut rest = pem;
+    while let Some(begin) = rest.find(BEGIN) {
+        rest = &rest[begin + BEGIN.len()..];
+        let Some(end) = rest.find(END) else {
+            break;
+        };
+        let body: String = rest[..end].lines().map(str::trim).collect();
+        rest = &rest[end + END.len()..];
+        let Ok(der) = base64::engine::general_purpose::STANDARD.decode(body) else {
+            continue;
+        };
+        if !der.is_empty() {
+            certs.push(rustls::pki_types::CertificateDer::from(der));
+        }
+    }
+    certs
+}
+
 /// Подключение RDP через IronRDP (чистый Rust, без FreeRDP FFI).
 /// Использует ironrdp-blocking для синхронной работы в отдельном потоке GTK.
 /// Поддерживает NLA (CredSSP через `RdpNetworkClient`) и классический
@@ -739,22 +833,32 @@ impl RdpConnection {
                 outputs
             }
             Err(e) => {
-                let text = e.to_string();
-                if text.to_ascii_lowercase().contains("decode") {
+                // `Display` у ironrdp-error показывает только контекст и место
+                // создания ошибки — например, `[decode error @ .../function.rs:250]
+                // decode error`. Настоящая причина лежит в цепочке source.
+                // `report()` печатает её целиком, поэтому в журнале появляется
+                // конкретный PDU/поле, а не бесполезная ссылка на core.
+                let report = e.report().to_string();
+                let is_decode = matches!(e.kind(), ironrdp_session::SessionErrorKind::Decode(_));
+                if is_decode {
                     *decode_errors += 1;
                     *frame_errors = frame_errors.saturating_add(1);
                     crate::logging::rdp_warn(&format!(
-                        "кадр RDP ({} байт) не декодирован ({} подряд): {text}",
+                        "кадр RDP ({} байт) не декодирован ({} подряд): {report}",
                         payload.len(),
                         *decode_errors
                     ));
-                    if *decode_errors <= 3 {
+                    if *decode_errors <= MAX_CONSECUTIVE_DECODE_ERRORS {
                         // Рамка уже прочитана целиком, поток не рассинхронизирован.
                         // Пропускаем битый графический/pointer-update и живём дальше.
                         return Ok(true);
                     }
+                    return Err(format!(
+                        "RDP: {} кадров подряд не декодированы. Последняя ошибка: {report}",
+                        *decode_errors
+                    ));
                 }
-                return Err(format!("ошибка обработки рамки: {e}"));
+                return Err(format!("ошибка обработки рамки: {report}"));
             }
         };
 
@@ -918,6 +1022,11 @@ fn probe_rdp_banner(host: &str, port: u16) -> Option<String> {
 /// не копила бесконечную очередь при мёртвом соединении.
 const MAX_PENDING_INPUT: usize = 64 * 1024;
 
+/// Сколько подряд битых кадров можно пропустить, прежде чем завершить сессию.
+/// Одиночные неизвестные update-типы встречаются на практике; серия из
+/// десятка означает, что декодер и сервер несовместимы и сессия бесполезна.
+const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 8;
+
 /// Кладёт кадр в очередь ввода. `false` — буфер переполнен и сброшен.
 fn queue_input(queue: &mut Vec<u8>, frame: Vec<u8>) -> bool {
     if frame.is_empty() {
@@ -948,6 +1057,75 @@ fn profile_username(profile: &Profile) -> Option<&str> {
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty())
+}
+
+/// Приводит логин и домен к формату, который принимает `sspi::Username`.
+///
+/// Пользователи вводят доменную учётную запись по-разному:
+///
+/// * `DOMAIN\admin` — домен уже внутри логина;
+/// * `admin@corp.example` — UPN, домен уже внутри логина;
+/// * `admin` + отдельное поле «Домен»;
+/// * `DOMAIN\admin` + отдельное поле «Домен» (частый случай при копировании
+///   учётных данных из документации).
+///
+/// `sspi::Username::new` отвергает смешанный формат, если передать
+/// `DOMAIN\admin` и одновременно `Some("DOMAIN")`: получается
+/// `DOMAIN\DOMAIN\admin`. Поэтому разделяем логин и домен до коннектора.
+fn normalize_rdp_identity(
+    username: &str,
+    configured_domain: &str,
+) -> Result<(String, Option<String>), String> {
+    let username = username.trim();
+    let configured_domain = configured_domain.trim();
+    if username.is_empty() {
+        return Err("не указан логин RDP".to_string());
+    }
+
+    if let Some((login_domain, account)) = username.split_once('\\') {
+        let login_domain = login_domain.trim();
+        let account = account.trim();
+        if login_domain.is_empty() || account.is_empty() {
+            return Err(
+                "логин RDP в формате DOMAIN\\пользователь заполнен не полностью".to_string(),
+            );
+        }
+        if account.contains(['\\', '@']) {
+            return Err(
+                "смешанный формат логина RDP: используйте DOMAIN\\пользователь или \
+                 пользователь@домен, но не оба сразу"
+                    .to_string(),
+            );
+        }
+        if !configured_domain.is_empty() && !configured_domain.eq_ignore_ascii_case(login_domain) {
+            return Err(format!(
+                "домен в логине «{login_domain}» не совпадает с полем «Домен» \
+                 «{configured_domain}»"
+            ));
+        }
+        return Ok((account.to_string(), Some(login_domain.to_string())));
+    }
+
+    // UPN уже содержит доменную часть. Отдельное поле «Домен» для CredSSP
+    // не нужно и только мешает: оставляем логин как есть.
+    if let Some((account, suffix)) = username.rsplit_once('@') {
+        if account.is_empty() || suffix.is_empty() || suffix.contains(['\\', '@']) {
+            return Err("некорректный UPN в логине RDP".to_string());
+        }
+        return Ok((username.to_string(), None));
+    }
+
+    if configured_domain.contains(['\\', '@']) || configured_domain.chars().any(char::is_whitespace)
+    {
+        return Err("некорректное имя домена RDP".to_string());
+    }
+
+    let domain = if configured_domain.is_empty() {
+        None
+    } else {
+        Some(configured_domain.to_string())
+    };
+    Ok((username.to_string(), domain))
 }
 
 /// Собирает итоговое сообщение об ошибке подключения из ошибок всех режимов
@@ -1295,11 +1473,7 @@ impl RdpConnection {
             .as_ref()
             .map(|p| p.expose_secret())
             .unwrap_or("");
-        let domain = if opts.domain.is_empty() {
-            None
-        } else {
-            Some(opts.domain.clone())
-        };
+        let (username, domain) = normalize_rdp_identity(username, &opts.domain)?;
         // 0x0 = «разрешение не задано» (быстрое подключение или старый
         // профиль). Раньше такое превращалось в 1x1 и рендер падал, теперь
         // используем разумное разрешение по умолчанию.
@@ -1362,6 +1536,31 @@ impl RdpConnection {
         if self.clipboard.enabled {
             connector.attach_static_channel(CliprdrClient::new(self.clipboard));
         }
+        // RDPDR (диски/принтеры) Windows активирует только вместе с RDPSND.
+        // Бэкенд создаётся, даже если включено только одно перенаправление:
+        // канал один, а состав устройств задаётся ниже.
+        if opts.redirect_drives || opts.redirect_printers {
+            let spool = crate::config::data_dir().join("prints");
+            match FileRedirectionBackend::new(crate::config::home_dir(), spool) {
+                Ok(backend) => {
+                    let mut rdpdr = Rdpdr::new(Box::new(backend), client_computer_name());
+                    if opts.redirect_drives {
+                        rdpdr = rdpdr
+                            .with_drives(Some(vec![(DRIVE_DEVICE_ID, DRIVE_NAME.to_string())]));
+                    }
+                    if opts.redirect_printers {
+                        rdpdr = rdpdr.with_printer(PRINTER_DEVICE_ID, PRINTER_NAME.to_string());
+                    }
+                    connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+                    connector.attach_static_channel(rdpdr);
+                }
+                Err(error) => {
+                    crate::logging::rdp_warn(&format!(
+                        "RDPDR не подключён: не удалось подготовить перенаправление: {error}"
+                    ));
+                }
+            }
+        }
 
         // 5. Запускаем процедуру подключения (до TLS-апгрейда)
         let should_upgrade =
@@ -1384,17 +1583,7 @@ impl RdpConnection {
             (framed, upgraded, Vec::new(), nla_active)
         } else {
             let (tls_stream, server_public_key) = {
-                let mut config = rustls::client::ClientConfig::builder()
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-                    .with_no_client_auth();
-
-                // Поддержка SSLKEYLOGFILE для отладки (Wireshark)
-                config.key_log = Arc::new(rustls::KeyLogFile::new());
-                // CredSSP не поддерживает TLS session resumption — отключаем
-                config.resumption = rustls::client::Resumption::disabled();
-
-                let config = Arc::new(config);
+                let config = Arc::new(tls_client_config(opts.ignore_certificate)?);
 
                 let server_name =
                     rustls::pki_types::ServerName::try_from(self.profile.host.clone())
@@ -1436,7 +1625,9 @@ impl RdpConnection {
             upgraded,
             connector,
             &mut framed,
-            &mut RdpNetworkClient,
+            &mut RdpNetworkClient {
+                ignore_certificate: opts.ignore_certificate,
+            },
             ironrdp_connector::ServerName::from(self.profile.host.clone()),
             server_public_key,
             None, // kerberos_config
@@ -1792,6 +1983,19 @@ impl RdpConnection {
     }
 }
 
+/// Имя клиентского компьютера для RDPDR (показывается в проводнике Windows).
+fn client_computer_name() -> String {
+    for variable in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(value) = std::env::var(variable) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return value.chars().take(64).collect();
+            }
+        }
+    }
+    "remotix".to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1992,6 +2196,47 @@ mod tests {
 
         profile.username = Some("   ".to_string());
         assert_eq!(profile_username(&profile), None, "пробелы — не логин");
+    }
+
+    #[test]
+    fn rdp_identity_accepts_down_level_upn_and_separate_domain() {
+        assert_eq!(
+            normalize_rdp_identity("DOMAIN\\admin", "").expect("down-level"),
+            ("admin".to_string(), Some("DOMAIN".to_string()))
+        );
+        assert_eq!(
+            normalize_rdp_identity("domain\\admin", "DOMAIN").expect("совпадающий домен"),
+            ("admin".to_string(), Some("domain".to_string()))
+        );
+        assert_eq!(
+            normalize_rdp_identity("admin@corp.example", "").expect("UPN"),
+            ("admin@corp.example".to_string(), None)
+        );
+        assert_eq!(
+            normalize_rdp_identity("admin@corp.example", "CORP").expect("UPN важнее поля"),
+            ("admin@corp.example".to_string(), None)
+        );
+        assert_eq!(
+            normalize_rdp_identity(" admin ", " CORP ").expect("отдельный домен"),
+            ("admin".to_string(), Some("CORP".to_string()))
+        );
+        assert_eq!(
+            normalize_rdp_identity("admin", "").expect("локальный пользователь"),
+            ("admin".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn rdp_identity_rejects_conflicting_or_mixed_formats() {
+        assert!(normalize_rdp_identity("", "").is_err());
+        assert!(normalize_rdp_identity("\\admin", "").is_err());
+        assert!(normalize_rdp_identity("DOMAIN\\", "").is_err());
+        assert!(normalize_rdp_identity("DOMAIN\\admin", "OTHER").is_err());
+        assert!(normalize_rdp_identity("DOMAIN\\admin@corp", "").is_err());
+        assert!(normalize_rdp_identity("admin@", "").is_err());
+        assert!(normalize_rdp_identity("@corp", "").is_err());
+        assert!(normalize_rdp_identity("admin", "BAD\\DOMAIN").is_err());
+        assert!(normalize_rdp_identity("admin", "BAD DOMAIN").is_err());
     }
 
     #[test]
@@ -2490,6 +2735,37 @@ mod tests {
     fn missing_tls_certificate_is_reported() {
         let err = extract_tls_server_public_key(None).expect_err("без цепочки — ошибка");
         assert!(err.contains("сертификат"), "{err}");
+    }
+
+    #[test]
+    fn pem_certificates_extract_all_complete_blocks() {
+        let pem = "\
+            служебный текст\n\
+            -----BEGIN CERTIFICATE-----\n\
+            dGVzdA==\n\
+            -----END CERTIFICATE-----\n\
+            -----BEGIN CERTIFICATE-----\n\
+            AAEC\n\
+            -----END CERTIFICATE-----\n";
+        let certs = pem_certificates(pem);
+        assert_eq!(certs.len(), 2);
+        assert_eq!(certs[0].as_ref(), b"test");
+        assert_eq!(certs[1].as_ref(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn tls_config_can_be_explicitly_insecure() {
+        assert!(tls_client_config(true).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tls_config_defaults_to_system_roots() {
+        if load_system_roots().is_empty() {
+            eprintln!("системные корневые сертификаты недоступны — проверка пропущена");
+            return;
+        }
+        assert!(tls_client_config(false).is_ok());
     }
 
     #[test]

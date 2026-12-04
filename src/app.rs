@@ -537,8 +537,6 @@ fn show_about(parent: &ApplicationWindow) {
              RDP · SSH · SFTP — всё в одном окне.\n\
              Работает полностью офлайн: без облака, без телеметрии.",
         )
-        .website("https://github.com/flytimopheev-sketch/remotix")
-        .website_label("Репозиторий проекта")
         .license_type(gtk4::License::MitX11)
         .copyright("Copyright © 2026 flytimopheev")
         .authors(vec!["flytimopheev <flytimopheev@gmail.com>".to_string()])

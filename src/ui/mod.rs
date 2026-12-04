@@ -8,6 +8,7 @@ pub mod profile_editor;
 pub mod rdp_viewer;
 pub mod settings_window;
 pub mod sftp_client;
+pub mod sftp_root;
 pub mod sftp_tab;
 pub mod terminal;
 pub mod theme;

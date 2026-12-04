@@ -198,15 +198,19 @@ fn terminal_page(settings: &Settings) -> gtk4::Box {
 
     let blink = Switch::new();
     blink.set_active(settings.terminal_cursor_blink());
+    blink.set_halign(gtk4::Align::Start);
 
     let metrics = Switch::new();
     metrics.set_active(settings.terminal_metrics());
+    metrics.set_halign(gtk4::Align::Start);
 
     let recording = Switch::new();
     recording.set_active(settings.terminal_recording());
+    recording.set_halign(gtk4::Align::Start);
 
     let restore = Switch::new();
     restore.set_active(settings.session_restore());
+    restore.set_halign(gtk4::Align::Start);
 
     let scheme = {
         let names: Vec<&str> = crate::ui::palette::SCHEMES
@@ -348,9 +352,11 @@ fn rdp_page(settings: &Settings) -> gtk4::Box {
 
     let nla = Switch::new();
     nla.set_active(settings.rdp_nla());
+    nla.set_halign(gtk4::Align::Start);
 
     let clipboard = Switch::new();
     clipboard.set_active(settings.rdp_clipboard());
+    clipboard.set_halign(gtk4::Align::Start);
 
     let depth = SpinButton::new(
         Some(&Adjustment::new(
@@ -367,6 +373,7 @@ fn rdp_page(settings: &Settings) -> gtk4::Box {
 
     let ctrl_alt_del = Switch::new();
     ctrl_alt_del.set_active(settings.rdp_send_ctrl_alt_del());
+    ctrl_alt_del.set_halign(gtk4::Align::Start);
 
     let grid = Grid::new();
     grid.set_row_spacing(8);
@@ -679,8 +686,10 @@ fn expect_page(state: &Rc<AppState>) -> gtk4::Box {
     send.set_show_peek_icon(true);
     send.set_placeholder_text(Some("ответ, который отправится в канал"));
     let once = Switch::new();
+    once.set_halign(gtk4::Align::Start);
     let enabled = Switch::new();
     enabled.set_active(true);
+    enabled.set_halign(gtk4::Align::Start);
 
     let grid = Grid::new();
     grid.set_row_spacing(8);

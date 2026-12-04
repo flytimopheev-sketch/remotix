@@ -56,6 +56,33 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="1.11.0" date="2026-12-04">
+      <description>
+        <p>Переадресация папки и принтера в RDP, root-SFTP, быстрые подключения и файловый менеджер в духе Far/MC.</p>
+        <ul>
+          <li>RDP: домашний каталог виден в Проводнике Windows как диск Remotix Home</li>
+          <li>RDP: виртуальный PostScript-принтер сохраняет задания в ~/.local/share/remotix/prints</li>
+          <li>RDP: проверка TLS-сертификата по системным корням и явное отключение в профиле</li>
+          <li>RDP: исправлены правая кнопка и двойной клик, доменный вход администратора</li>
+          <li>RDP: подробные ошибки декодирования вместо function.rs:250</li>
+          <li>SFTP: вход от root через sudo/su, F5–F8, диалоги и прогресс передачи</li>
+          <li>Быстрое подключение: host, user@host и URI ssh://, rdp://, vnc://</li>
+          <li>«О программе»: только автор, без ссылки на репозиторий</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.10.0" date="2026-12-01">
+      <description>
+        <p>Переадресация портов SSH, две панели терминала, автопереподключение и исправления RDP/SFTP.</p>
+        <ul>
+          <li>SSH: переадресация портов L/R/D и SOCKS5-прокси</li>
+          <li>SSH: импорт ~/.ssh/config с ProxyJump и переадресациями</li>
+          <li>SSH: автопереподключение и keepalive, разделение терминала</li>
+          <li>RDP: мышь, колесо и автологин для xrdp/РЕД ОС</li>
+          <li>SFTP: вход по ключу, ssh-agent или паролю</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.9.3" date="2026-11-21">
       <description>
         <p>Курсор RDP теперь виден всегда, обновлённое оформление интерфейса.</p>
