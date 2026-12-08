@@ -874,8 +874,15 @@ impl TerminalView {
                 if stack.visible_child_name().as_deref() == Some("alt") {
                     self.widget.clipboard().set_text(&screen.borrow().text());
                 } else {
+                    // В текстовом режиме (без VTE) Ctrl+Shift+C раньше
+                    // копировал весь буфер, даже если пользователь выделил
+                    // несколько строк. Сначала берём выделение, и только
+                    // если его нет — весь текст.
                     let buffer = view.buffer();
-                    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+                    let (start, end) = buffer
+                        .selection_bounds()
+                        .unwrap_or_else(|| (buffer.start_iter(), buffer.end_iter()));
+                    let text = buffer.text(&start, &end, false);
                     self.widget.clipboard().set_text(&text);
                 }
             }

@@ -830,6 +830,46 @@ impl Database {
         Ok(out)
     }
 
+    /// Добавляет один раз практичные стартовые сниппеты.
+    ///
+    /// Маркер в `meta` не даёт засеять примеры повторно после того, как
+    /// пользователь удалил их вручную. Если в базе уже есть свои команды,
+    /// примеры не добавляются и маркер всё равно ставится.
+    pub fn seed_default_snippets(&self, key: &[u8; 32]) -> Result<usize, String> {
+        const MARKER: &str = "snippets_seeded";
+        if self.meta_get(MARKER).is_some() {
+            return Ok(0);
+        }
+        let existing = self.list_snippets(key)?;
+        let mut added = 0usize;
+        if existing.is_empty() {
+            const DEFAULTS: &[(&str, &str)] = &[
+                ("Свободное место", "df -h"),
+                ("Память", "free -h"),
+                ("Загрузка системы", "uptime"),
+                ("Кто на сервере", "who"),
+                (
+                    "Самые активные процессы",
+                    "ps aux --sort=-%cpu | head -n 15",
+                ),
+                ("Сбойные службы systemd", "systemctl --failed"),
+                ("Сетевые адреса", "ip -brief addr"),
+                ("Ошибки журнала", "journalctl -p err -n 50 --no-pager"),
+                (
+                    "Размер каталогов /var",
+                    "du -xh --max-depth=1 /var 2>/dev/null | sort -h",
+                ),
+                ("Обновление пакетов (dnf)", "sudo dnf upgrade --refresh"),
+            ];
+            for (name, command) in DEFAULTS {
+                self.add_snippet(key, name, command)?;
+                added += 1;
+            }
+        }
+        self.meta_set(MARKER, b"1").map_err(|e| e.to_string())?;
+        Ok(added)
+    }
+
     /// Добавляет сниппет; команда шифруется тем же ключом, что и пароли.
     pub fn add_snippet(&self, key: &[u8; 32], name: &str, command: &str) -> Result<i64, String> {
         let t = now();
@@ -1500,6 +1540,63 @@ mod tests {
 
         db.delete_snippet(id).expect("удаление сниппета");
         assert!(db.list_snippets(&key).expect("чтение").is_empty());
+    }
+
+    #[test]
+    fn default_snippets_are_seeded_exactly_once() {
+        let (db, key) = opened();
+        assert!(db.list_snippets(&key).expect("пустая база").is_empty());
+
+        let added = db
+            .seed_default_snippets(&key)
+            .expect("первичное заполнение");
+        assert_eq!(added, 10);
+        let snippets = db.list_snippets(&key).expect("примеры сниппетов");
+        assert_eq!(snippets.len(), 10);
+        assert!(
+            snippets.iter().any(|s| s.name == "Свободное место"),
+            "должен быть пример про диск"
+        );
+        assert!(
+            snippets.iter().any(|s| s.command == "free -h"),
+            "команды должны расшифровываться"
+        );
+
+        // Повторный запуск приложения не должен дублировать примеры.
+        assert_eq!(
+            db.seed_default_snippets(&key)
+                .expect("повторное заполнение"),
+            0
+        );
+        assert_eq!(db.list_snippets(&key).expect("без дублей").len(), 10);
+
+        // Удалённый пользователем пример не возвращается: маркер важнее.
+        let first = snippets[0].id;
+        db.delete_snippet(first).expect("удаление примера");
+        assert_eq!(db.seed_default_snippets(&key).expect("после удаления"), 0);
+        assert_eq!(db.list_snippets(&key).expect("без возврата").len(), 9);
+    }
+
+    #[test]
+    fn default_snippets_do_not_mix_with_user_snippets() {
+        let (db, key) = opened();
+        db.add_snippet(&key, "Моя команда", "echo test")
+            .expect("свой сниппет");
+
+        assert_eq!(
+            db.seed_default_snippets(&key)
+                .expect("заполнение поверх своих"),
+            0
+        );
+        let snippets = db.list_snippets(&key).expect("список");
+        assert_eq!(snippets.len(), 1, "примеры не должны смешиваться со своими");
+        assert_eq!(snippets[0].name, "Моя команда");
+
+        // Маркер уже стоит: даже после удаления своего сниппета примеры не
+        // появятся задним числом.
+        db.delete_snippet(snippets[0].id).expect("удаление");
+        assert_eq!(db.seed_default_snippets(&key).expect("повтор"), 0);
+        assert!(db.list_snippets(&key).expect("пусто").is_empty());
     }
 }
 

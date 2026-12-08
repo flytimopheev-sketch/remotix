@@ -70,9 +70,10 @@ pub struct CliprdrClient {
     local_text: Option<String>,
     /// Сервер прислал Monitor Ready: можно объявлять форматы.
     remote_ready: bool,
-    /// Сервер прислал Clipboard Capabilities: по MS-RDPECLIP только в этом
-    /// случае клиент отвечает своими capabilities.
+    /// Сервер прислал Clipboard Capabilities.
     server_caps_received: bool,
+    /// Клиент уже отправил свои capabilities: повторно их не шлём.
+    client_caps_sent: bool,
     /// Сервер поддерживает длинные имена форматов (generalFlags 0x2).
     server_long_names: bool,
     /// Форматы, которые мы запросили у сервера и ждём в Data Response.
@@ -90,6 +91,7 @@ impl CliprdrClient {
             local_text: None,
             remote_ready: false,
             server_caps_received: false,
+            client_caps_sent: false,
             server_long_names: false,
             pending_requests: VecDeque::new(),
             events: VecDeque::new(),
@@ -175,12 +177,14 @@ impl CliprdrClient {
         self.remote_ready = true;
         crate::logging::rdp_info("CLIPRDR: канал готов");
 
-        // MS-RDPECLIP: после Monitor Ready клиент отправляет capabilities,
-        // если получил их от сервера, затем обязательно Format List — даже
-        // пустой. Иначе буферы не синхронизируются.
+        // MS-RDPECLIP: после Monitor Ready клиент отправляет свои
+        // capabilities и обязательно Format List — даже пустой. Раньше
+        // capabilities ждали серверные: если сервер присылал их уже после
+        // Monitor Ready, клиент молчал, и обмен текстом не начинался.
         let mut out = Vec::with_capacity(2);
-        if self.server_caps_received {
+        if !self.client_caps_sent {
             out.push(SvcMessage::from(self.client_caps_pdu()));
+            self.client_caps_sent = true;
         }
         out.push(SvcMessage::from(self.format_list_pdu()));
         out
@@ -204,7 +208,15 @@ impl CliprdrClient {
                 crate::logging::rdp_warn("CLIPRDR: некорректные capabilities сервера");
             }
         }
-        Vec::new()
+        // Сервер может прислать capabilities до Monitor Ready — тогда
+        // отправка произойдёт в on_monitor_ready. Если после и клиент ещё
+        // не отправлял свои, отвечаем сейчас.
+        if self.remote_ready && !self.client_caps_sent {
+            self.client_caps_sent = true;
+            vec![SvcMessage::from(self.client_caps_pdu())]
+        } else {
+            Vec::new()
+        }
     }
 
     fn on_temp_directory(&mut self, data: &[u8]) -> Vec<SvcMessage> {
@@ -726,12 +738,23 @@ mod tests {
     }
 
     #[test]
-    fn monitor_ready_without_server_caps_sends_only_format_list() {
+    fn monitor_ready_sends_client_caps_even_before_server_caps() {
+        // Сервер может прислать capabilities уже после Monitor Ready.
+        // Клиент обязан не ждать их, иначе обмен текстом не начнётся.
         let mut client = CliprdrClient::new(config(true, true));
         let out = process(&mut client, monitor_ready());
-        assert_eq!(out.len(), 1, "без caps сервера клиент не шлёт свои");
-        assert_eq!(&out[0][0..2], &MSG_FORMAT_LIST.to_le_bytes());
-        assert!(out[0][HEADER_SIZE..].is_empty());
+        assert_eq!(out.len(), 2, "caps клиента + обязательный Format List");
+        assert_eq!(&out[0][0..2], &MSG_CLIP_CAPS.to_le_bytes());
+        assert_eq!(&out[1][0..2], &MSG_FORMAT_LIST.to_le_bytes());
+        assert!(out[1][HEADER_SIZE..].is_empty());
+    }
+
+    #[test]
+    fn late_server_caps_does_not_duplicate_client_caps() {
+        let mut client = CliprdrClient::new(config(true, true));
+        let _ = process(&mut client, monitor_ready());
+        let out = process(&mut client, server_caps(0));
+        assert!(out.is_empty(), "caps уже отправлены вместе с Monitor Ready");
     }
 
     #[test]

@@ -174,6 +174,7 @@ impl ProfileEditor {
                 "1440×900",
                 "1600×900",
                 "1920×1080",
+                "Полный экран",
             ]))
             .selected(0)
             .build();
@@ -190,8 +191,10 @@ impl ProfileEditor {
         ignore_certificate.set_active(false);
         ignore_certificate.set_tooltip_text(Some(
             "Не проверять TLS-сертификат RDP-сервера. Нужно для самоподписанных \
-             сертификатов. По умолчанию сертификат проверяется по системным \
-             корневым центрам; отключайте проверку только в доверенной сети.",
+             сертификатов RED OS, xrdp и Windows. По умолчанию сертификат \
+             проверяется по системным корневым центрам; отключайте проверку \
+             только для доверенного сервера в доверенной сети. Это явная \
+             настройка профиля, автоматически проверка не отключается.",
         ));
         let redirect_drives = Switch::new();
         redirect_drives.set_halign(gtk4::Align::Start);
@@ -247,13 +250,17 @@ impl ProfileEditor {
             if !p.rdp_options.domain.is_empty() {
                 domain.set_text(&p.rdp_options.domain);
             }
-            let idx = match (p.rdp_options.width, p.rdp_options.height) {
-                (1280, 800) => 1,
-                (1280, 1024) => 2,
-                (1440, 900) => 3,
-                (1600, 900) => 4,
-                (1920, 1080) => 5,
-                _ => 0,
+            let idx = if p.rdp_options.fullscreen {
+                6
+            } else {
+                match (p.rdp_options.width, p.rdp_options.height) {
+                    (1280, 800) => 1,
+                    (1280, 1024) => 2,
+                    (1440, 900) => 3,
+                    (1600, 900) => 4,
+                    (1920, 1080) => 5,
+                    _ => 0,
+                }
             };
             resolution.set_selected(idx);
             legacy_rdp.set_active(p.rdp_options.allow_legacy_security);
@@ -274,6 +281,7 @@ impl ProfileEditor {
                 "1440x900" => 3,
                 "1600x900" => 4,
                 "1920x1080" => 5,
+                "fullscreen" => 6,
                 _ => 0,
             };
             resolution.set_selected(idx);
@@ -324,7 +332,7 @@ impl ProfileEditor {
         let cap_cert = add_field(
             &extra_grid,
             6,
-            "Не проверять сертификат RDP:",
+            "Не проверять сертификат RDP (доверенный сервер):",
             &ignore_certificate,
         );
         let cap_drives = add_field(
@@ -541,13 +549,21 @@ impl ProfileEditor {
                 } else {
                     None
                 };
-                let (width, height) = match resolution.selected() {
-                    1 => (1280, 800),
-                    2 => (1280, 1024),
-                    3 => (1440, 900),
-                    4 => (1600, 900),
-                    5 => (1920, 1080),
-                    _ => (1024, 768),
+                let fullscreen = resolution.selected() == 6;
+                // В полноэкранном режиме размер запрашивается у сервера по
+                // текущему монитору при подключении. 0 — явный признак
+                // «подставить размер монитора», а не жёсткие 1024×768.
+                let (width, height) = if fullscreen {
+                    (0, 0)
+                } else {
+                    match resolution.selected() {
+                        1 => (1280, 800),
+                        2 => (1280, 1024),
+                        3 => (1440, 900),
+                        4 => (1600, 900),
+                        5 => (1920, 1080),
+                        _ => (1024, 768),
+                    }
                 };
 
                 let mac_text = mac.text().trim().to_string();
@@ -613,6 +629,7 @@ impl ProfileEditor {
                 let mut rdp = base_rdp_options.clone();
                 rdp.width = width;
                 rdp.height = height;
+                rdp.fullscreen = fullscreen;
                 rdp.domain = domain.text().trim().to_string();
                 rdp.nla = nla_default;
                 rdp.allow_legacy_security = legacy_rdp.is_active();

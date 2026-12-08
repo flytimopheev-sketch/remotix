@@ -27,6 +27,12 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(db: Rc<Database>, key: [u8; 32]) -> Self {
+        // Один раз наполняем пустой список сниппетов практичными примерами.
+        // Пользовательские команды не перезаписываются, а после удаления
+        // примеров маркер в meta не даёт добавить их снова.
+        if let Err(e) = db.seed_default_snippets(&key) {
+            crate::logging::warn(&format!("не удалось добавить примеры сниппетов: {e}"));
+        }
         Self {
             db,
             key: Rc::new(RefCell::new(Some(key))),

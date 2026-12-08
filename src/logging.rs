@@ -19,6 +19,9 @@ const DEFAULT_MAX_LEN: usize = 8192;
 /// Диагностический журнал RDP ограничен по размеру: старый файл
 /// переименовывается в `rdp.log.1` при превышении.
 const RDP_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Журнал падений ограничен, чтобы приложение не росло бесконечно при
+/// повторяющемся сбое. Backtrace одного падения обычно занимает десятки КБ.
+const CRASH_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Настройки санитайзера.
 #[derive(Debug, Clone)]
@@ -257,12 +260,99 @@ pub fn rdp_error(message: &str) {
     rdp(Level::Error, message);
 }
 
-/// Ставит обработчик паники, который пишет место и причину в журнал RDP.
+/// Неблокирующая запись в журнал RDP для обработчика паники.
 ///
-/// Без этого паника в фоновом потоке RDP/SFTP оставляла только строку
-/// `thread '...' panicked at ...` в stderr, а пользователь видел «сессия
-/// закрыта». Обработчик не заменяет стандартный: после записи вызывается
-/// прежний хук, поэтому backtrace при `RUST_BACKTRACE=1` сохраняется.
+/// Обычный [`rdp`] берёт мьютекс: если паника случилась во время записи
+/// журнала, обработчик паники зависнет на том же мьютексе. Здесь журнал
+/// пишется только при свободном мьютексе; полная диагностика уже лежит в
+/// отдельном `crash.log`.
+fn rdp_try(level: Level, message: &str) {
+    let clean = sanitize(message);
+    match level {
+        Level::Error => eprintln!("Remotix: ошибка: {clean}"),
+        Level::Warn | Level::Info => eprintln!("Remotix: {clean}"),
+    }
+
+    let mut guard = match RDP_LOG.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if guard.is_none() {
+        *guard = Some(RdpLog::new(rdp_log_path()));
+    }
+    if let Some(log) = guard.as_mut() {
+        log.write(level, &clean);
+    }
+}
+
+/// Путь журнала падений (отдельно от RDP-диагностики).
+pub fn crash_log_path() -> PathBuf {
+    crate::config::data_dir().join("logs").join("crash.log")
+}
+
+/// Создаёт файл журнала падений (если его ещё нет) и возвращает путь.
+pub fn ensure_crash_log_file() -> Result<PathBuf, String> {
+    let path = crash_log_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("не удалось создать {}: {e}", parent.display()))?;
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("не удалось открыть {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Дописывает падение с backtrace в отдельный журнал.
+///
+/// Здесь намеренно не используется общий мьютекс RDP-журнала: если паника
+/// случилась во время записи RDP-лога, попытка взять тот же мьютекс могла бы
+/// зависнуть. Файл открывается заново только в момент падения.
+fn write_crash_log(record: &str) {
+    let path = crash_log_path();
+    if let Some(parent) = path.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            eprintln!(
+                "Remotix: не удалось создать каталог журнала падений {}: {e}",
+                parent.display()
+            );
+            return;
+        }
+    }
+    let too_big = fs::metadata(&path)
+        .map(|meta| meta.len() >= CRASH_LOG_MAX_BYTES)
+        .unwrap_or(false);
+    if too_big {
+        let rotated = path.with_file_name("crash.log.1");
+        let _ = fs::remove_file(&rotated);
+        let _ = fs::rename(&path, &rotated);
+    }
+    match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(mut file) => {
+            if let Err(e) = file.write_all(record.as_bytes()).and_then(|_| file.flush()) {
+                eprintln!(
+                    "Remotix: не удалось записать журнал падений {}: {e}",
+                    path.display()
+                );
+            }
+        }
+        Err(e) => eprintln!(
+            "Remotix: не удалось открыть журнал падений {}: {e}",
+            path.display()
+        ),
+    }
+}
+
+/// Ставит обработчик паники, который пишет место, причину и backtrace в
+/// отдельный `logs/crash.log`, а краткую запись — в журнал RDP.
+///
+/// Без этого паника оставляла только строку `thread '...' panicked at ...`
+/// в stderr, который пользователь не видит. Обработчик не заменяет
+/// стандартный: после записи вызывается прежний хук, поэтому поведение при
+/// `RUST_BACKTRACE=1` сохраняется.
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -278,7 +368,18 @@ pub fn install_panic_hook() {
             .unwrap_or_else(|| "неизвестное место".to_string());
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("без имени");
-        rdp_error(&format!("паника в потоке «{name}» ({location}): {payload}"));
+        let short = format!("паника в потоке «{name}» ({location}): {payload}");
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let record = format!(
+            "=== {} ===\nпоток: {name}\nместо: {location}\nпричина: {}\nbacktrace:\n{backtrace}\n\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+            sanitize(payload)
+        );
+        // Сначала отдельный crash.log: он не зависит от мьютекса RDP-журнала.
+        // Затем пытаемся дописать краткую строку в RDP-журнал, но не ждём
+        // мьютекс, который мог быть занят в момент паники.
+        write_crash_log(&record);
+        rdp_try(Level::Error, &short);
         previous(info);
     }));
 }
@@ -498,6 +599,34 @@ mod tests {
         assert!(text.contains(REDACTED), "нет маскировки: {text}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panic_hook_writes_backtrace_to_crash_log() {
+        let path = crash_log_path();
+        // Тест не должен уничтожать реальный журнал падений разработчика:
+        // сохраняем его и возвращаем после проверки.
+        let backup = fs::read(&path).ok();
+        let _ = fs::remove_file(&path);
+
+        install_panic_hook();
+        let result = std::panic::catch_unwind(|| panic!("remotix-test-panic-marker"));
+        assert!(result.is_err(), "тестовая паника должна быть поймана");
+
+        let text = fs::read_to_string(&path).expect("журнал падений");
+        assert!(text.contains("remotix-test-panic-marker"), "{text}");
+        assert!(text.contains("поток:"), "нет имени потока: {text}");
+        assert!(text.contains("место:"), "нет места паники: {text}");
+        assert!(text.contains("backtrace:"), "нет backtrace: {text}");
+        assert!(
+            text.contains("remotix::logging::tests"),
+            "backtrace не содержит кадр теста: {text}"
+        );
+
+        let _ = fs::remove_file(&path);
+        if let Some(backup) = backup {
+            let _ = fs::write(&path, backup);
+        }
     }
 }
 

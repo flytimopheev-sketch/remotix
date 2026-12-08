@@ -63,6 +63,8 @@ enum ToRdp {
     },
     /// Синтетическая последовательность `Ctrl+Alt+Del`.
     CtrlAltDel,
+    /// Запросить у сервера полную перерисовку экрана.
+    Refresh,
     /// Локальный текст, который нужно объявить удалённой стороне.
     ClipboardText(String),
 }
@@ -74,7 +76,7 @@ pub struct RdpViewer {
 
 impl RdpViewer {
     /// Создаёт просмотрщик и запускает подключение в фоновом потоке.
-    pub fn new(profile: Profile, on_state: Rc<dyn Fn(SessionState)>) -> Self {
+    pub fn new(mut profile: Profile, on_state: Rc<dyn Fn(SessionState)>) -> Self {
         let root = GtkBox::new(gtk4::Orientation::Vertical, 0);
 
         // Экран рисуется в DrawingArea: у него нулевой минимальный размер,
@@ -85,6 +87,19 @@ impl RdpViewer {
         area.set_hexpand(true);
         area.set_vexpand(true);
         area.add_css_class("remotix-remote-screen");
+
+        // «Полный экран» в профиле означает не только безрамочное окно, но и
+        // удалённый рабочий стол размером с текущий монитор. Иначе картинка
+        // 1024×768 растягивается на весь экран и выглядит размытой.
+        if profile.rdp_options.fullscreen {
+            if let Some((width, height)) = primary_monitor_size(&area) {
+                profile.rdp_options.width = width;
+                profile.rdp_options.height = height;
+                crate::logging::rdp_info(&format!(
+                    "RDP: полноэкранный режим, запрашиваем рабочий стол {width}×{height}"
+                ));
+            }
+        }
 
         // Размер удалённого экрана (нужен для пересчёта координат мыши).
         let remote_size = Rc::new(Cell::new((0u32, 0u32)));
@@ -243,8 +258,22 @@ impl RdpViewer {
             });
         }
 
+        let refresh_btn = Button::with_label("⟳");
+        refresh_btn.set_tooltip_text(Some(
+            "Перерисовать экран. Если после подключения виден только чёрный фон, \
+             нажмите эту кнопку: сервер заново пришлёт содержимое рабочего стола.",
+        ));
+        {
+            let tx = tx_rdp.clone();
+            refresh_btn.connect_clicked(move |_| {
+                let _ = tx.send(ToRdp::Refresh);
+            });
+        }
+
         let fs_btn = Button::with_label("⛶");
-        fs_btn.set_tooltip_text(Some("Полный экран (F11)"));
+        fs_btn.set_tooltip_text(Some(
+            "Полный экран: F11 или Ctrl+Alt+Enter. Повторное нажатие возвращает окно.",
+        ));
         {
             let area_fs = area.clone();
             fs_btn.connect_clicked(move |_| toggle_fullscreen(&area_fs));
@@ -252,6 +281,7 @@ impl RdpViewer {
 
         panel.append(&quality);
         panel.append(&scale_btn);
+        panel.append(&refresh_btn);
         panel.append(&log_btn);
         panel.append(&fs_btn);
         panel.append(&cad);
@@ -263,20 +293,30 @@ impl RdpViewer {
         overlay.add_overlay(&panel);
         root.append(&overlay);
 
-        // F11 ловим на уровне корня вкладки: фокус может быть на кнопке
-        // панели, а не на DrawingArea. Повторные press-события при
-        // удержании клавиши не должны дёргать полноэкранный режим.
+        // F11 и Ctrl+Alt+Enter ловим на уровне корня вкладки: фокус может
+        // быть на кнопке панели, а не на DrawingArea. Повторные press-события
+        // при удержании клавиши не должны дёргать полноэкранный режим.
+        let fs_combo_down = Rc::new(Cell::new(false));
         {
-            let area_f11 = area.clone();
+            let area_fs = area.clone();
             let f11_down = Rc::new(Cell::new(false));
+            let combo_down = fs_combo_down.clone();
             let controller = gtk4::EventControllerKey::new();
             controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
             controller.connect_key_pressed({
                 let f11_down = f11_down.clone();
-                move |_, key, _, _| {
+                let combo_down = combo_down.clone();
+                move |_, key, _, state| {
                     if key == gdk::Key::F11 {
                         if !f11_down.replace(true) {
-                            toggle_fullscreen(&area_f11);
+                            toggle_fullscreen(&area_fs);
+                        }
+                        glib::Propagation::Stop
+                    } else if is_fullscreen_combo(key, state) {
+                        // Первый Return запускает переключение, последующие
+                        // (автоповтор удерживаемой клавиши) игнорируются.
+                        if !combo_down.replace(true) {
+                            toggle_fullscreen(&area_fs);
                         }
                         glib::Propagation::Stop
                     } else {
@@ -287,9 +327,35 @@ impl RdpViewer {
             controller.connect_key_released(move |_, key, _, _| {
                 if key == gdk::Key::F11 {
                     f11_down.set(false);
+                    return;
+                }
+                if is_enter_key(key) && combo_down.get() {
+                    // Отпускание придёт и в DrawingArea. Не сбрасываем флаг
+                    // сразу, иначе обработчик экрана отправит в RDP
+                    // «отпускание Enter», которому не предшествовало нажатие.
+                    let combo = combo_down.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(250), move || {
+                        combo.set(false);
+                    });
                 }
             });
             root.add_controller(controller);
+        }
+
+        // Профиль «Полный экран» открывает окно без рамки сразу после
+        // появления вкладки. Ждём map: до этого корневое окно ещё не готово
+        // к переключению.
+        if profile.rdp_options.fullscreen {
+            let area_fs = area.clone();
+            let once = Rc::new(Cell::new(false));
+            area.connect_map(move |_| {
+                if !once.replace(true) {
+                    glib::idle_add_local_once({
+                        let area_fs = area_fs.clone();
+                        move || toggle_fullscreen(&area_fs)
+                    });
+                }
+            });
         }
 
         // ---------------- Отрисовка кадра ----------------
@@ -334,119 +400,163 @@ impl RdpViewer {
             let tx_ui = tx_ui.clone();
             let cancelled = cancelled.clone();
             std::thread::spawn(move || {
-                let mut conn = RdpConnection::new(profile);
-                if cancelled.load(Ordering::Relaxed) {
-                    return;
-                }
-
-                if let Err(e) = conn.connect() {
-                    let _ = tx_ui.send(ToUi::State(SessionState::Failed(e)));
-                    return;
-                }
-                if cancelled.load(Ordering::Relaxed) {
-                    return;
-                }
-                let _ = tx_ui.send(ToUi::State(SessionState::Connected));
-
-                // Неблокирующий сокет: иначе цикл просмотра не сможет
-                // обрабатывать клавиатуру и мышь, пока сервер молчит.
-                if let Err(e) = conn.set_nonblocking(true) {
-                    let _ = tx_ui.send(ToUi::State(SessionState::Failed(e)));
-                    return;
-                }
-
-                let mut last: Vec<u8> = Vec::new();
-                let mut frames_since: u32 = 0;
-                let mut bytes_mark: u64 = 0;
-                let mut errors_mark: u32 = 0;
-                let mut stats_at = Instant::now();
-                loop {
+                // Паника в фоновом потоке не должна оставлять вкладку в
+                // вечном «подключении»: ловим её, пишем crash.log хуком и
+                // показываем пользователю понятную ошибку.
+                let panic_tx = tx_ui.clone();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let mut conn = RdpConnection::new(profile);
                     if cancelled.load(Ordering::Relaxed) {
                         return;
                     }
 
-                    // Ввод от пользователя. Disconnected означает, что
-                    // вкладку закрыли: поток RDP больше не нужен.
-                    loop {
-                        match rx_rdp.try_recv() {
-                            Ok(ToRdp::Key { key, pressed }) => conn.send_key(key, pressed),
-                            Ok(ToRdp::Mouse {
-                                x,
-                                y,
-                                buttons,
-                                event,
-                            }) => conn.send_mouse(x, y, buttons, event),
-                            Ok(ToRdp::Wheel { x, y, delta }) => conn.send_wheel(x, y, delta),
-                            Ok(ToRdp::CtrlAltDel) => conn.send_ctrl_alt_del(),
-                            Ok(ToRdp::ClipboardText(text)) => conn.set_clipboard(&text),
-                            Err(mpsc::TryRecvError::Empty) => break,
-                            Err(mpsc::TryRecvError::Disconnected) => return,
-                        }
+                    if let Err(e) = conn.connect() {
+                        let _ = tx_ui.send(ToUi::State(SessionState::Failed(e)));
+                        return;
+                    }
+                    if cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let _ = tx_ui.send(ToUi::State(SessionState::Connected));
+
+                    // Неблокирующий сокет: иначе цикл просмотра не сможет
+                    // обрабатывать клавиатуру и мышь, пока сервер молчит.
+                    if let Err(e) = conn.set_nonblocking(true) {
+                        let _ = tx_ui.send(ToUi::State(SessionState::Failed(e)));
+                        return;
                     }
 
-                    match conn.run() {
-                        Ok(active) => {
-                            if !active {
-                                if let Some(reason) = conn.close_reason() {
-                                    crate::logging::rdp_info(&format!(
-                                        "RDP-сессия завершена: {reason}"
-                                    ));
-                                    let _ = tx_ui.send(ToUi::State(SessionState::Closed));
-                                    return;
+                    // Некоторые серверы после подключения не присылают первый
+                    // кадр, пока их не попросят перерисовать рабочий стол.
+                    // Запрос безопасен и для серверов без refresh-rect: они
+                    // просто его игнорируют.
+                    let _ = conn.request_full_refresh();
+                    let mut last_frame_at = Instant::now();
+                    let mut refresh_count = 0u32;
+
+                    let mut last: Vec<u8> = Vec::new();
+                    let mut frames_since: u32 = 0;
+                    let mut bytes_mark: u64 = 0;
+                    let mut errors_mark: u32 = 0;
+                    let mut stats_at = Instant::now();
+                    loop {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return;
+                        }
+
+                        // Ввод от пользователя. Disconnected означает, что
+                        // вкладку закрыли: поток RDP больше не нужен.
+                        loop {
+                            match rx_rdp.try_recv() {
+                                Ok(ToRdp::Key { key, pressed }) => conn.send_key(key, pressed),
+                                Ok(ToRdp::Mouse {
+                                    x,
+                                    y,
+                                    buttons,
+                                    event,
+                                }) => conn.send_mouse(x, y, buttons, event),
+                                Ok(ToRdp::Wheel { x, y, delta }) => conn.send_wheel(x, y, delta),
+                                Ok(ToRdp::CtrlAltDel) => conn.send_ctrl_alt_del(),
+                                Ok(ToRdp::Refresh) => {
+                                    if let Err(e) = conn.request_full_refresh() {
+                                        crate::logging::rdp_warn(&format!(
+                                            "RDP: не удалось запросить перерисовку: {e}"
+                                        ));
+                                    } else {
+                                        last_frame_at = Instant::now();
+                                        refresh_count = 0;
+                                    }
                                 }
+                                Ok(ToRdp::ClipboardText(text)) => conn.set_clipboard(&text),
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => return,
                             }
-                            // Кадр забираем не только после серверной рамки
-                            // (active): ввод мыши рисует курсор прямо в буфер
-                            // (image_dirty) — на простаивающем рабочем столе
-                            // сервер молчит, а курсор двигаться обязан.
-                            if active || conn.take_image_dirty() {
-                                if let Some((w, h)) = conn.image_size() {
-                                    let pixels = conn.image_pixels();
-                                    if !pixels.is_empty() && pixels != last.as_slice() {
-                                        last.clear();
-                                        last.extend_from_slice(pixels);
-                                        frames_since = frames_since.saturating_add(1);
-                                        let _ = tx_ui.send(ToUi::Frame {
-                                            width: u32::from(w),
-                                            height: u32::from(h),
-                                            pixels: last.clone(),
-                                        });
+                        }
+
+                        match conn.run() {
+                            Ok(active) => {
+                                if !active {
+                                    if let Some(reason) = conn.close_reason() {
+                                        crate::logging::rdp_info(&format!(
+                                            "RDP-сессия завершена: {reason}"
+                                        ));
+                                        let _ = tx_ui.send(ToUi::State(SessionState::Closed));
+                                        return;
+                                    }
+                                }
+                                // Кадр забираем не только после серверной рамки
+                                // (active): ввод мыши рисует курсор прямо в буфер
+                                // (image_dirty) — на простаивающем рабочем столе
+                                // сервер молчит, а курсор двигаться обязан.
+                                if active || conn.take_image_dirty() {
+                                    if let Some((w, h)) = conn.image_size() {
+                                        let pixels = conn.image_pixels();
+                                        if !pixels.is_empty() && pixels != last.as_slice() {
+                                            last.clear();
+                                            last.extend_from_slice(pixels);
+                                            frames_since = frames_since.saturating_add(1);
+                                            last_frame_at = Instant::now();
+                                            refresh_count = 0;
+                                            let _ = tx_ui.send(ToUi::Frame {
+                                                width: u32::from(w),
+                                                height: u32::from(h),
+                                                pixels: last.clone(),
+                                            });
+                                        }
                                     }
                                 }
                             }
+                            Err(e) => {
+                                crate::logging::rdp_error(&format!("RDP-сессия: {e}"));
+                                let _ = tx_ui.send(ToUi::State(SessionState::Failed(e)));
+                                return;
+                            }
                         }
-                        Err(e) => {
-                            crate::logging::rdp_error(&format!("RDP-сессия: {e}"));
-                            let _ = tx_ui.send(ToUi::State(SessionState::Failed(e)));
-                            return;
+
+                        // Если новых кадров нет, повторяем запрос полной
+                        // перерисовки. Считать «кадров нет» по пустому буферу
+                        // нельзя: сервер может прислать один чёрный кадр и
+                        // замолчать — именно так выглядит чёрный экран при
+                        // «TLS 0 к/с». Поэтому ориентируемся на время
+                        // последнего нового кадра, а не на его содержимое.
+                        if last_frame_at.elapsed() >= Duration::from_secs(3) && refresh_count < 10 {
+                            refresh_count = refresh_count.saturating_add(1);
+                            last_frame_at = Instant::now();
+                            if let Err(e) = conn.request_full_refresh() {
+                                crate::logging::rdp_warn(&format!(
+                                    "RDP: повторный запрос перерисовки не отправлен: {e}"
+                                ));
+                            }
                         }
-                    }
 
-                    // Текст, который сервер положил в удалённый буфер.
-                    for text in conn.take_clipboard_text() {
-                        let _ = tx_ui.send(ToUi::ClipboardText(text));
-                    }
+                        // Текст, который сервер положил в удалённый буфер.
+                        for text in conn.take_clipboard_text() {
+                            let _ = tx_ui.send(ToUi::ClipboardText(text));
+                        }
 
-                    // Раз в секунду обновляем индикатор качества. Задержка —
-                    // время от последнего ввода до ответа сервера, ошибки —
-                    // ошибки декодирования кадров за последнюю секунду.
-                    if stats_at.elapsed() >= Duration::from_secs(1) {
-                        let q = conn.quality();
-                        let errors_since = q.decode_errors.saturating_sub(errors_mark);
-                        let latency = q
-                            .latency_ms
-                            .map(|ms| format!("{ms} мс"))
-                            .unwrap_or_else(|| "—".to_string());
-                        let kbps =
-                            ((q.bytes_received.saturating_sub(bytes_mark)) * 8 / 1000) as u32;
-                        let summary = format!(
-                            "{} · {} · {} к/с · ошибки {}",
-                            q.security.label(),
-                            latency,
-                            frames_since,
-                            errors_since
-                        );
-                        let tooltip = format!(
+                        // Раз в секунду обновляем индикатор качества. Задержка —
+                        // время от последнего ввода до ответа сервера, ошибки —
+                        // ошибки декодирования кадров за последнюю секунду.
+                        if stats_at.elapsed() >= Duration::from_secs(1) {
+                            let q = conn.quality();
+                            let errors_since = q.decode_errors.saturating_sub(errors_mark);
+                            let latency = q
+                                .latency_ms
+                                .map(|ms| format!("{ms} мс"))
+                                .unwrap_or_else(|| "—".to_string());
+                            let kbps =
+                                ((q.bytes_received.saturating_sub(bytes_mark)) * 8 / 1000) as u32;
+                            // «к/с» в старой строке читалось как килобайты в
+                            // секунду и сбивало с толку: на статичном рабочем
+                            // столе всегда 0. Пишем явно «кадр/с».
+                            let summary = format!(
+                                "{} · {} · {} кадр/с · ошибки {}",
+                                q.security.label(),
+                                latency,
+                                frames_since,
+                                errors_since
+                            );
+                            let tooltip = format!(
                             "Безопасность: {}\nОтклик на ввод: {}\nКадров в секунду: {}\nТрафик: {} кбит/с\nОшибки декодирования за секунду: {} (всего {})",
                             q.security.label(),
                             latency,
@@ -455,26 +565,33 @@ impl RdpViewer {
                             errors_since,
                             q.decode_errors
                         );
-                        let latency_ms = q.latency_ms.unwrap_or(0);
-                        let class = if errors_since > 3 || latency_ms > 250 {
-                            "remotix-rdp-quality-bad"
-                        } else if errors_since > 0 || latency_ms > 100 {
-                            "remotix-rdp-quality-warn"
-                        } else {
-                            "remotix-rdp-quality-good"
-                        };
-                        let _ = tx_ui.send(ToUi::Quality {
-                            summary,
-                            tooltip,
-                            class,
-                        });
-                        stats_at = Instant::now();
-                        frames_since = 0;
-                        bytes_mark = q.bytes_received;
-                        errors_mark = q.decode_errors;
-                    }
+                            let latency_ms = q.latency_ms.unwrap_or(0);
+                            let class = if errors_since > 3 || latency_ms > 250 {
+                                "remotix-rdp-quality-bad"
+                            } else if errors_since > 0 || latency_ms > 100 {
+                                "remotix-rdp-quality-warn"
+                            } else {
+                                "remotix-rdp-quality-good"
+                            };
+                            let _ = tx_ui.send(ToUi::Quality {
+                                summary,
+                                tooltip,
+                                class,
+                            });
+                            stats_at = Instant::now();
+                            frames_since = 0;
+                            bytes_mark = q.bytes_received;
+                            errors_mark = q.decode_errors;
+                        }
 
-                    std::thread::sleep(Duration::from_millis(12));
+                        std::thread::sleep(Duration::from_millis(12));
+                    }
+                }));
+                if outcome.is_err() {
+                    let log = crate::logging::crash_log_path().display().to_string();
+                    let _ = panic_tx.send(ToUi::State(SessionState::Failed(format!(
+                        "Внутренняя ошибка RDP-потока. Подробности записаны в {log}"
+                    ))));
                 }
             });
         }
@@ -495,6 +612,9 @@ impl RdpViewer {
             let cancelled = cancelled.clone();
 
             let mut was_connected = false;
+            let mut connected_at: Option<Instant> = None;
+            let mut got_frame = false;
+            let mut no_frame_warned = false;
             glib::timeout_add_local(Duration::from_millis(25), move || {
                 if cancelled.load(Ordering::Relaxed) || area.upgrade().is_none() {
                     return glib::ControlFlow::Break;
@@ -507,6 +627,14 @@ impl RdpViewer {
                             pixels,
                         }) => {
                             remote_size.set((width, height));
+                            // Первый кадр может быть полностью чёрным: сервер
+                            // присылает его до готовности рабочего стола. Такой
+                            // кадр не считаем «картинка пришла», иначе через
+                            // 8 секунд пользователь не увидит подсказку и
+                            // останется с чёрным экраном и «0 к/с». Альфа в
+                            // BGRA32 всегда 255, поэтому проверяем только
+                            // цветовые каналы.
+                            let has_picture = frame_has_picture(&pixels);
                             // Кадр приходит в формате BGRA32 (BgrA32) — это
                             // нативный порядок байтов cairo ARgb32, поэтому
                             // буфер отдаётся в ImageSurface без конвертации.
@@ -523,9 +651,12 @@ impl RdpViewer {
                                     if let Some(area) = area.upgrade() {
                                         area.queue_draw();
                                     }
+                                    got_frame |= has_picture;
                                     spinner.set_spinning(false);
                                     spinner.set_visible(false);
-                                    hint.set_visible(false);
+                                    if has_picture {
+                                        hint.set_visible(false);
+                                    }
                                 }
                                 Err(e) => {
                                     crate::logging::rdp_warn(&format!(
@@ -566,6 +697,9 @@ impl RdpViewer {
                             match &state {
                                 SessionState::Connected => {
                                     was_connected = true;
+                                    connected_at = Some(Instant::now());
+                                    got_frame = false;
+                                    no_frame_warned = false;
                                     spinner.set_spinning(false);
                                     quality.set_text("Ожидание данных…");
                                     // После подключения сразу отдаём фокус
@@ -581,6 +715,7 @@ impl RdpViewer {
                                     spinner.set_spinning(false);
                                     spinner.set_visible(false);
                                     quality.set_text("—");
+                                    connected_at = None;
                                     let prefix = if was_connected {
                                         "Сессия завершена с ошибкой"
                                     } else {
@@ -593,6 +728,7 @@ impl RdpViewer {
                                     spinner.set_spinning(false);
                                     spinner.set_visible(false);
                                     quality.set_text("—");
+                                    connected_at = None;
                                     hint.set_text("Сессия завершена: сервер закрыл соединение.");
                                     hint.set_visible(true);
                                 }
@@ -600,7 +736,29 @@ impl RdpViewer {
                             }
                             on_state(state);
                         }
-                        Err(_) => return glib::ControlFlow::Continue,
+                        Err(_) => {
+                            // Подключение установлено, но сервер так и не
+                            // прислал ни одного кадра. Показываем не только
+                            // «TLS 0 к/с», но и объяснение с действием.
+                            if !got_frame && !no_frame_warned {
+                                if let Some(at) = connected_at {
+                                    if at.elapsed() > Duration::from_secs(8) {
+                                        no_frame_warned = true;
+                                        spinner.set_spinning(false);
+                                        spinner.set_visible(false);
+                                        quality.set_text("Нет кадров");
+                                        hint.set_text(
+                                            "Соединение установлено, но сервер не прислал изображение.\n\
+                                             Нажмите «⟳» на панели или измените размер окна. \
+                                             Если экран остаётся чёрным, проверьте, что на сервере \
+                                             запущен рабочий стол (а не только вход в систему).",
+                                        );
+                                        hint.set_visible(true);
+                                    }
+                                }
+                            }
+                            return glib::ControlFlow::Continue;
+                        }
                     }
                 }
             });
@@ -609,6 +767,7 @@ impl RdpViewer {
         // ---------------- Клавиатура ----------------
         {
             let tx = tx_rdp.clone();
+            let fs_combo_down = fs_combo_down.clone();
             let controller = gtk4::EventControllerKey::new();
             controller.connect_key_pressed({
                 let tx = tx.clone();
@@ -621,9 +780,13 @@ impl RdpViewer {
                 }
             });
             controller.connect_key_released(move |_, key, keycode, _state| {
-                // F11 переключает полный экран в capture-фазе корня;
-                // release в удалённую сессию отправлять не нужно.
+                // F11 и Ctrl+Alt+Enter переключают полный экран в capture-фазе
+                // корня; их release в удалённую сессию отправлять не нужно.
                 if key == gdk::Key::F11 {
+                    return;
+                }
+                if is_enter_key(key) && fs_combo_down.get() {
+                    fs_combo_down.set(false);
                     return;
                 }
                 let _ = tx.send(ToRdp::Key {
@@ -780,6 +943,49 @@ impl RdpViewer {
     pub fn root(&self) -> &GtkBox {
         &self.root
     }
+}
+
+/// Возвращает размер основного монитора в пикселях.
+///
+/// GDK отдаёт геометрию монитора в «пикселях приложения»; для удалённого
+/// рабочего стола нужен именно видимый размер, а не физическая матрица.
+fn primary_monitor_size(area: &DrawingArea) -> Option<(u32, u32)> {
+    let display = area.display();
+    let monitors = display.monitors();
+    let object = monitors.item(0)?;
+    let monitor = object.downcast::<gdk::Monitor>().ok()?;
+    let geometry = monitor.geometry();
+    let width = u32::try_from(geometry.width()).ok()?;
+    let height = u32::try_from(geometry.height()).ok()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// Есть ли в BGRA-кадре хоть один цветной/светлый пиксель.
+///
+/// Полностью чёрный первый кадр сервер часто присылает до готовности
+/// рабочего стола; его нельзя считать признаком того, что изображение уже
+/// пришло. Альфа-канал всегда 255 и в проверке не участвует.
+fn frame_has_picture(pixels: &[u8]) -> bool {
+    pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[0] > 8 || px[1] > 8 || px[2] > 8)
+}
+
+/// `Enter` на основной или цифровой клавиатуре.
+fn is_enter_key(key: gdk::Key) -> bool {
+    matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+}
+
+/// Сочетание `Ctrl+Alt+Enter` — переключение полноэкранного режима.
+fn is_fullscreen_combo(key: gdk::Key, state: gdk::ModifierType) -> bool {
+    let forbidden = gdk::ModifierType::SHIFT_MASK
+        | gdk::ModifierType::SUPER_MASK
+        | gdk::ModifierType::META_MASK;
+    is_enter_key(key)
+        && state.contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK)
+        && !state.intersects(forbidden)
 }
 
 /// Переключает полноэкранный режим окна, в котором находится экран RDP.
@@ -974,6 +1180,37 @@ mod tests {
         assert_eq!(gdk_button_bit(8), None);
     }
 
+    #[test]
+    fn fullscreen_combo_accepts_ctrl_alt_enter_only() {
+        let base = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+        assert!(is_fullscreen_combo(gdk::Key::Return, base));
+        assert!(is_fullscreen_combo(gdk::Key::KP_Enter, base));
+        assert!(!is_fullscreen_combo(
+            gdk::Key::Return,
+            gdk::ModifierType::CONTROL_MASK
+        ));
+        assert!(!is_fullscreen_combo(
+            gdk::Key::Return,
+            gdk::ModifierType::ALT_MASK
+        ));
+        assert!(!is_fullscreen_combo(
+            gdk::Key::Return,
+            base | gdk::ModifierType::SHIFT_MASK
+        ));
+        assert!(!is_fullscreen_combo(gdk::Key::F11, base));
+    }
+
+    #[test]
+    fn black_first_frame_is_not_treated_as_picture() {
+        // BGRA32: цветовые каналы нулевые, альфа 255 — это чёрный кадр.
+        let black = [0u8, 0, 0, 255, 0, 0, 0, 255];
+        assert!(!frame_has_picture(&black));
+        let gray = [9u8, 9, 9, 255];
+        assert!(frame_has_picture(&gray));
+        let blue = [255u8, 0, 0, 255];
+        assert!(frame_has_picture(&blue));
+    }
+
     /// Живой smoke-тест RDP-просмотрщика: X11 + xrdp на 127.0.0.1:3389.
     ///
     /// Запускается вручную (`--ignored`) под Xvfb. Окно висит 5 минут,
@@ -990,7 +1227,7 @@ mod tests {
             return;
         }
 
-        let profile = Profile {
+        let mut profile = Profile {
             id: 0,
             name: "live-rdp".to_string(),
             protocol: Protocol::Rdp,
@@ -1014,6 +1251,14 @@ mod tests {
             updated_at: 0,
             last_connected_at: None,
         };
+
+        if std::env::var_os("REMOTIX_TEST_FULLSCREEN").is_some() {
+            // Профиль «Полный экран»: ширина/высота 0 означают «взять размер
+            // монитора». Это проверяется вручную под Xvfb + xdotool.
+            profile.rdp_options.fullscreen = true;
+            profile.rdp_options.width = 0;
+            profile.rdp_options.height = 0;
+        }
 
         let window = gtk4::Window::new();
         window.set_title(Some("remotix-live-rdp"));

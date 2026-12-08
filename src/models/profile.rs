@@ -40,6 +40,10 @@ pub struct RdpOptions {
     pub width: u32,
     #[serde(default)]
     pub height: u32,
+    /// Открывать сессию в полноэкранном режиме и запрашивать у сервера
+    /// разрешение текущего монитора.
+    #[serde(default)]
+    pub fullscreen: bool,
     #[serde(default = "default_color_depth")]
     pub color_depth: u32,
     #[serde(default)]
@@ -83,6 +87,7 @@ impl Default for RdpOptions {
         Self {
             width: 0,
             height: 0,
+            fullscreen: false,
             color_depth: default_color_depth(),
             domain: String::new(),
             redirect_drives: false,

@@ -339,6 +339,7 @@ fn rdp_page(settings: &Settings) -> gtk4::Box {
             "1440×900",
             "1600×900",
             "1920×1080",
+            "Полный экран",
         ]))
         .selected(match settings.rdp_resolution().as_str() {
             "1280x800" => 1,
@@ -346,6 +347,7 @@ fn rdp_page(settings: &Settings) -> gtk4::Box {
             "1440x900" => 3,
             "1600x900" => 4,
             "1920x1080" => 5,
+            "fullscreen" => 6,
             _ => 0,
         })
         .build();
@@ -404,6 +406,7 @@ fn rdp_page(settings: &Settings) -> gtk4::Box {
                 3 => "1440x900",
                 4 => "1600x900",
                 5 => "1920x1080",
+                6 => "fullscreen",
                 _ => "1024x768",
             };
             let _ = settings.set(

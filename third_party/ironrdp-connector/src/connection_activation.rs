@@ -338,6 +338,10 @@ fn create_client_confirm_active(
         CapabilitySet::General(General {
             major_platform_type: config.platform,
             extra_flags: GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR,
+            // Без этого флага сервер вправе не присылать полный кадр после
+            // подключения, пока пользователь не изменит размер окна. Именно
+            // так проявляется «чёрный экран» у части RDP-серверов.
+            refresh_rect_support: true,
             ..Default::default()
         }),
         CapabilitySet::Bitmap(Bitmap {

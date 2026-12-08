@@ -479,6 +479,58 @@ impl RootSftp {
         Err(format!("удаление {path}: неожиданный ответ {kind}"))
     }
 
+    /// Читает файл целиком, но не больше `max` байт.
+    ///
+    /// Ограничение нужно редактору: открывать многогигабайтный журнал в
+    /// TextView бессмысленно и опасно для памяти.
+    pub fn read_file(&mut self, remote: &str, max: usize) -> Result<Vec<u8>, String> {
+        let stat = self.stat(remote)?;
+        if stat.size > max as u64 {
+            return Err(format!(
+                "Файл {remote} слишком большой для просмотра/правки ({} байт, максимум {max})",
+                stat.size
+            ));
+        }
+        let handle = self.open_handle(remote, FXF_READ, &[0, 0, 0, 0])?;
+        self.with_handle(handle, |this, handle| {
+            let mut out = Vec::new();
+            let mut offset = 0u64;
+            loop {
+                let request = TRANSFER_CHUNK.min(max.saturating_add(1).saturating_sub(out.len()));
+                if request == 0 {
+                    break;
+                }
+                let Some(data) = this.read_data(handle, offset, request as u32)? else {
+                    break;
+                };
+                if data.is_empty() {
+                    break;
+                }
+                out.extend_from_slice(&data);
+                if out.len() > max {
+                    return Err(format!(
+                        "Файл {remote} слишком большой для просмотра/правки"
+                    ));
+                }
+                offset = offset.saturating_add(data.len() as u64);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Перезаписывает файл содержимым (создаёт при отсутствии).
+    pub fn write_file(&mut self, remote: &str, data: &[u8]) -> Result<(), String> {
+        let handle = self.open_handle(remote, FXF_WRITE | FXF_CREAT | FXF_TRUNC, &[0, 0, 0, 0])?;
+        self.with_handle(handle, |this, handle| {
+            let mut offset = 0u64;
+            for chunk in data.chunks(TRANSFER_CHUNK) {
+                this.write_data(handle, offset, chunk)?;
+                offset = offset.saturating_add(chunk.len() as u64);
+            }
+            Ok(())
+        })
+    }
+
     pub fn download(
         &mut self,
         remote: &str,

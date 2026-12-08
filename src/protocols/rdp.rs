@@ -1152,6 +1152,26 @@ fn connection_error_message(
     }
 
     let lower: Vec<String> = errors.iter().map(|e| e.to_lowercase()).collect();
+    // Ошибка проверки TLS-сертификата — самая частая причина «Remmina
+    // подключается, а Remotix нет» на RED OS/Windows с самоподписанным
+    // сертификатом. Проверку нельзя отключать молча, поэтому объясняем, где
+    // находится явная настройка доверия.
+    let tls_cert_error = lower.iter().any(|e| {
+        e.contains("invalid peer certificate")
+            || e.contains("invalid certificate")
+            || e.contains("unknownissuer")
+            || e.contains("ca used as end entity")
+            || e.contains("certificateerror")
+    });
+    if tls_cert_error {
+        message.push_str(
+            "Проверка TLS-сертификата RDP-сервера не пройдена (обычно это \
+             самоподписанный сертификат RED OS или Windows). Если сервер \
+             доверенный, включите в свойствах профиля «Не проверять \
+             сертификат RDP» — проверка не отключается автоматически. ",
+        );
+    }
+
     // Сервер явно требует NLA (CredSSP): откат на TLS/RC4 бессмысленен, а
     // подсказка про RC4 и «проверьте порт» только уводят в сторону.
     let requires_credssp = lower.iter().any(|e| {
@@ -1239,7 +1259,7 @@ fn connection_error_message(
         message.push(' ');
     }
 
-    if banner.is_none() && !requires_credssp && !standard_security_error {
+    if banner.is_none() && !requires_credssp && !standard_security_error && !tls_cert_error {
         message.push_str("Проверьте адрес, порт (по умолчанию 3389) и доступность узла.");
     }
 
@@ -1689,6 +1709,57 @@ impl RdpConnection {
     /// компонент, построчно сверху вниз). Пустой срез, если кадр не готов.
     pub fn image_pixels(&self) -> &[u8] {
         self.image.as_ref().map(|i| i.data()).unwrap_or(&[])
+    }
+
+    /// Просит сервер заново прислать содержимое всего рабочего стола.
+    ///
+    /// Некоторые RDP-серверы (в частности, xrdp и часть сборок Windows)
+    /// после подключения не отправляют первый полный кадр, если клиент не
+    /// поддержал Refresh Rect. Для пользователя это выглядит как чёрный
+    /// экран при статусе «TLS 0 к/с». Запрос также используется кнопкой
+    /// «⟳» в просмотрщике.
+    pub fn request_full_refresh(&mut self) -> Result<(), String> {
+        use ironrdp_pdu::geometry::InclusiveRectangle;
+        use ironrdp_pdu::rdp::headers::ShareDataPdu;
+        use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
+
+        let (width, height) = self.image_size().unwrap_or_else(|| {
+            let (w, h) = effective_desktop_size(
+                self.profile.rdp_options.width,
+                self.profile.rdp_options.height,
+            );
+            (
+                u16::try_from(w).unwrap_or(1024),
+                u16::try_from(h).unwrap_or(768),
+            )
+        });
+        if width == 0 || height == 0 {
+            return Err("размер удалённого экрана ещё неизвестен".to_string());
+        }
+        let pdu = ShareDataPdu::RefreshRectangle(RefreshRectanglePdu {
+            areas_to_refresh: vec![InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: width.saturating_sub(1),
+                bottom: height.saturating_sub(1),
+            }],
+        });
+        let frame = {
+            let stage = self
+                .stage
+                .as_ref()
+                .ok_or("RDP-сессия не инициализирована")?;
+            let mut output = ironrdp_pdu::WriteBuf::new();
+            stage
+                .encode_static(&mut output, pdu)
+                .map_err(|e| format!("запрос перерисовки RDP: {e}"))?;
+            output.into_inner()
+        };
+        if !queue_input(&mut self.outgoing, frame) {
+            return Err("очередь ввода RDP переполнена".to_string());
+        }
+        self.flush_outgoing();
+        Ok(())
     }
 
     /// Отправляет готовую fast-path рамку в сокет, зашифровав её при
@@ -2315,6 +2386,39 @@ mod tests {
         assert_eq!(security_transport_error(false, plain.clone()), plain);
     }
 
+    /// Проверяет запрос полной перерисовки: именно он лечит «TLS 0 к/с»
+    /// и чёрный экран у серверов, которые не шлют первый кадр сами.
+    #[test]
+    fn full_refresh_request_is_accepted_by_server() {
+        if TcpStream::connect("127.0.0.1:3389").is_err() {
+            eprintln!("RDP-сервер на 127.0.0.1:3389 недоступен — тест пропущен");
+            return;
+        }
+
+        let mut conn = RdpConnection::new(test_profile());
+        if let Err(e) = conn.connect() {
+            panic!("подключение к RDP-серверу не удалось: {e}");
+        }
+        conn.set_nonblocking(true)
+            .expect("неблокирующий режим сокета");
+        conn.request_full_refresh()
+            .expect("сервер должен принять Refresh Rect");
+
+        // После запроса сессия обязана остаться рабочей и отдать кадр.
+        let mut got_frame = false;
+        for _ in 0..100 {
+            match conn.run() {
+                Ok(true) => {
+                    got_frame = true;
+                    break;
+                }
+                Ok(false) => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => panic!("сессия разорвалась после Refresh Rect: {e}"),
+            }
+        }
+        assert!(got_frame, "кадр не получен после Refresh Rect");
+    }
+
     /// Проверяет подключение к RDP-серверу и получение кадра рабочего стола.
     ///
     /// Требует запущенного RDP-сервера на `127.0.0.1:3389` (в CI это
@@ -2822,6 +2926,23 @@ mod tests {
         assert_eq!(msg.matches("os error 104").count(), 1, "{msg}");
         assert_eq!(msg.matches("Причина:").count(), 1, "{msg}");
         assert_eq!(msg.matches("требует NLA").count(), 1, "{msg}");
+    }
+
+    #[test]
+    fn tls_certificate_error_explains_explicit_profile_switch() {
+        let error = "ошибка TLS-рукопожатия с host:3389: invalid peer certificate: \
+                     Other(OtherError(CaUsedAsEndEntity))"
+            .to_string();
+        let msg = connection_error_message("host:3389", None, &[error], false, true);
+        assert!(
+            msg.contains("Не проверять сертификат RDP"),
+            "должна быть явная подсказка про настройку: {msg}"
+        );
+        assert!(
+            msg.contains("не отключается автоматически"),
+            "нельзя обещать молчаливое отключение проверки: {msg}"
+        );
+        assert!(!msg.contains("Проверьте адрес, порт"), "{msg}");
     }
 
     #[test]

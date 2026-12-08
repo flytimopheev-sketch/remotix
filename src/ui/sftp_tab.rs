@@ -15,7 +15,8 @@
 //!   * `Ctrl+V`       — вставить объекты из буфера обмена;
 //!   * `Delete`       — удалить выделенный объект.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -41,6 +42,20 @@ enum ToSftp {
     Rename(String, String),
     /// Копирование файла на сервере (из текущего каталога в текущий).
     CopyRemote(String, String),
+    /// Переключить существующую SSH-сессию на SFTP от root.
+    ElevateRoot(String),
+    /// Вернуться к обычному SFTP от вошедшего пользователя.
+    DropRoot,
+    /// Прочитать удалённый файл для F3/F4.
+    ReadText {
+        name: String,
+        editable: bool,
+    },
+    /// Сохранить изменённый текст удалённого файла.
+    WriteText {
+        name: String,
+        content: String,
+    },
 }
 
 /// Объект в буфере обмена файлового менеджера.
@@ -64,6 +79,14 @@ enum ToUi {
     },
     Status(String),
     Error(String),
+    /// Текущий режим root включён/выключен.
+    RootMode(bool),
+    /// Содержимое удалённого файла для встроенного просмотрщика/редактора.
+    FileText {
+        name: String,
+        content: String,
+        editable: bool,
+    },
 }
 
 /// Отправляет прогресс в UI не чаще 10 раз в секунду.
@@ -101,7 +124,10 @@ fn run_sftp_command(
         ToSftp::Cd(path) => panel.cd(&path).map(|_| String::new()),
         ToSftp::CdUp => panel.cd_up().map(|_| String::new()),
         ToSftp::Upload(name) => {
-            let from = local_dir.lock().unwrap().join(&name);
+            let from = local_dir
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .join(&name);
             let mut last = None;
             panel
                 .upload_with_progress(&from, &name, &mut |done, total| {
@@ -110,7 +136,10 @@ fn run_sftp_command(
                 .map(|_| format!("Файл {name} загружен на сервер"))
         }
         ToSftp::Download(name) => {
-            let to = local_dir.lock().unwrap().join(&name);
+            let to = local_dir
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .join(&name);
             let mut last = None;
             panel
                 .download_with_progress(&name, &to, &mut |done, total| {
@@ -130,6 +159,29 @@ fn run_sftp_command(
                     send_progress(tx_ui, &to, done, total, &mut last);
                 })
                 .map(|_| format!("Файл {to} создан на сервере"))
+        }
+        ToSftp::ElevateRoot(password) => {
+            panel.use_root(Some(&password))?;
+            let _ = tx_ui.send(ToUi::RootMode(true));
+            Ok("SFTP: режим root включён, доступны все каталоги".to_string())
+        }
+        ToSftp::DropRoot => {
+            panel.use_user()?;
+            let _ = tx_ui.send(ToUi::RootMode(false));
+            Ok("SFTP: режим root выключен".to_string())
+        }
+        ToSftp::ReadText { name, editable } => {
+            let content = panel.read_text(&name)?;
+            let _ = tx_ui.send(ToUi::FileText {
+                name,
+                content,
+                editable,
+            });
+            Ok(String::new())
+        }
+        ToSftp::WriteText { name, content } => {
+            panel.write_text(&name, &content)?;
+            Ok(format!("Файл {name} сохранён"))
         }
     }
 }
@@ -195,6 +247,156 @@ impl Pane {
     }
 }
 
+/// Функция перечитывания панели; хранится в Rc, потому что нужна и
+/// клавиатуре, и кнопкам действий.
+type ReloadFn = Rc<dyn Fn()>;
+/// Ячейка, в которую локальная панель кладёт своё замыкание перечитывания.
+type ReloadSlot = Rc<RefCell<Option<ReloadFn>>>;
+
+/// Действие кнопки панели функций.
+#[derive(Clone, Copy)]
+enum BarAction {
+    Rename,
+    View,
+    Edit,
+    Copy,
+    Mkdir,
+    Delete,
+}
+
+/// Контекст одной панели для общих действий кнопок и клавиатуры.
+struct BarPane {
+    remote: bool,
+    list: ListBox,
+    entries: Rc<RefCell<Vec<Entry>>>,
+    tx: mpsc::Sender<ToSftp>,
+    local_dir: Arc<Mutex<PathBuf>>,
+    remote_entries: Rc<RefCell<Vec<Entry>>>,
+    status: Label,
+    /// Перечитать локальную панель (для удалённой — пустая заглушка).
+    reload: Rc<dyn Fn()>,
+}
+
+impl BarPane {
+    fn selected(&self) -> Option<Entry> {
+        selected_entry(&self.list, &self.entries)
+    }
+
+    fn parent(&self) -> Option<gtk4::Window> {
+        parent_window(&self.list)
+    }
+
+    fn run(&self, action: BarAction) {
+        let selected = self.selected();
+        let parent = self.parent();
+        match action {
+            BarAction::Rename => {
+                let Some(entry) = selected else { return };
+                if self.remote {
+                    rename_remote(parent, self.tx.clone(), &entry);
+                } else {
+                    rename_local(
+                        parent,
+                        self.local_dir.clone(),
+                        self.reload.clone(),
+                        self.status.clone(),
+                        &entry,
+                    );
+                }
+            }
+            BarAction::View | BarAction::Edit => {
+                let Some(entry) = selected else { return };
+                if entry.is_dir {
+                    self.status
+                        .set_text("Для каталога просмотр/правка недоступны");
+                    return;
+                }
+                let editable = matches!(action, BarAction::Edit);
+                if self.remote {
+                    if self
+                        .tx
+                        .send(ToSftp::ReadText {
+                            name: entry.name.clone(),
+                            editable,
+                        })
+                        .is_ok()
+                    {
+                        self.status.set_text(&format!(
+                            "Чтение {}{}…",
+                            entry.name,
+                            if editable { " для правки" } else { "" }
+                        ));
+                    }
+                } else {
+                    let path = self
+                        .local_dir
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .join(&entry.name);
+                    open_local_text(
+                        parent,
+                        &path,
+                        editable,
+                        self.reload.clone(),
+                        self.status.clone(),
+                    );
+                }
+            }
+            BarAction::Copy => {
+                let Some(entry) = selected else { return };
+                if entry.is_dir {
+                    self.status
+                        .set_text("Копирование каталогов целиком пока не поддерживается");
+                    return;
+                }
+                if self.remote {
+                    copy_remote_to_local(
+                        parent,
+                        self.tx.clone(),
+                        self.local_dir.clone(),
+                        self.status.clone(),
+                        &entry,
+                    );
+                } else {
+                    copy_local_to_remote(
+                        parent,
+                        self.tx.clone(),
+                        self.remote_entries.clone(),
+                        self.status.clone(),
+                        &entry,
+                    );
+                }
+            }
+            BarAction::Mkdir => {
+                if self.remote {
+                    mkdir_remote(parent, self.tx.clone());
+                } else {
+                    mkdir_local(
+                        parent,
+                        self.local_dir.clone(),
+                        self.reload.clone(),
+                        self.status.clone(),
+                    );
+                }
+            }
+            BarAction::Delete => {
+                let Some(entry) = selected else { return };
+                if self.remote {
+                    delete_remote(parent, self.tx.clone(), &entry);
+                } else {
+                    delete_local(
+                        parent,
+                        self.local_dir.clone(),
+                        self.reload.clone(),
+                        self.status.clone(),
+                        &entry,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Вкладка SFTP-клиента.
 pub struct SftpTab {
     pub root: GtkBox,
@@ -222,6 +424,8 @@ impl SftpTab {
         // Буфер обмена файлового менеджера (Ctrl+C / Ctrl+V).
         let clip: Rc<RefCell<Vec<ClipItem>>> = Rc::new(RefCell::new(Vec::new()));
 
+        let root_active = Rc::new(Cell::new(profile.ssh_options.su_to_root));
+
         // ---------------- Строка состояния ----------------
         let status = Label::new(Some("Готово"));
         status.set_xalign(0.0);
@@ -241,6 +445,88 @@ impl SftpTab {
         statusbar.append(&status);
         statusbar.append(&progress);
         root.append(&statusbar);
+
+        // ---------------- Панель функций ----------------
+        // Дублирует горячие клавиши кнопками: заказчик просил видимые
+        // F2/F3/F4 и остальные действия, а не только скрытые сочетания.
+        let actions = GtkBox::new(gtk4::Orientation::Horizontal, 4);
+        for m in ["margin-top", "margin-bottom", "margin-start", "margin-end"] {
+            actions.set_property(m, 4);
+        }
+        let mk_action = |label: &str, tip: &str| {
+            let b = gtk4::Button::with_label(label);
+            b.set_tooltip_text(Some(tip));
+            b
+        };
+        let f2 = mk_action("F2 Имя", "Переименовать выделенный объект");
+        let f3 = mk_action("F3 Просмотр", "Открыть файл для просмотра");
+        let f4 = mk_action("F4 Правка", "Открыть текстовый файл для редактирования");
+        let f5 = mk_action("F5 Копир.", "Копировать в соседнюю панель");
+        let f6 = mk_action("F6 Имя", "Переименовать (как F2)");
+        let f7 = mk_action("F7 Каталог", "Создать каталог");
+        let f8 = mk_action("F8 Удалить", "Удалить объект");
+        let f10 = mk_action("F10 Закрыть", "Закрыть вкладку SFTP");
+        let refresh_btn = mk_action("⟳", "Обновить удалённый каталог (Ctrl+R)");
+        let root_btn = mk_action(
+            if root_active.get() {
+                "root ✓"
+            } else {
+                "root"
+            },
+            "Включить/выключить SFTP от root через sudo/su",
+        );
+        for b in [
+            &f2,
+            &f3,
+            &f4,
+            &f5,
+            &f6,
+            &f7,
+            &f8,
+            &f10,
+            &refresh_btn,
+            &root_btn,
+        ] {
+            actions.append(b);
+        }
+        root.append(&actions);
+
+        {
+            let tx = tx_sftp.clone();
+            let active = root_active.clone();
+            let btn = root_btn.clone();
+            let root_weak = root.downgrade();
+            let status = status.clone();
+            root_btn.connect_clicked(move |_| {
+                if active.get() {
+                    btn.set_label("Переключение…");
+                    status.set_text("Возврат к SFTP от обычного пользователя…");
+                    let _ = tx.send(ToSftp::DropRoot);
+                    return;
+                }
+                // Всегда спрашиваем пароль при ручном повышении. Сохранённый
+                // в профиле пароль уже был испробован при открытии вкладки;
+                // если он устарел, повторять его из кнопки бессмысленно.
+                let parent = root_weak.upgrade().and_then(|w| parent_window(&w));
+                let tx = tx.clone();
+                let btn = btn.clone();
+                let status = status.clone();
+                ask_password(
+                    parent,
+                    "SFTP от root",
+                    "Пароль root для sudo/su:",
+                    Rc::new(move |password| {
+                        if password.is_empty() {
+                            status.set_text("Пароль root не введён");
+                            return;
+                        }
+                        btn.set_label("Переключение…");
+                        status.set_text("Включение SFTP от root…");
+                        let _ = tx.send(ToSftp::ElevateRoot(password));
+                    }),
+                );
+            });
+        }
 
         // ---------------- Панели ----------------
         let local = Pane::new("Локальный", false);
@@ -279,78 +565,126 @@ impl SftpTab {
             let tx_ui = tx_ui.clone();
             let local_dir = local_dir.clone();
             std::thread::spawn(move || {
-                let verifier = move |prompt: &HostKeyPrompt| {
-                    tx_hk_prompt.send(prompt.clone()).is_ok()
-                        && rx_hk_answer
-                            .recv_timeout(Duration::from_secs(300))
-                            .unwrap_or(false)
-                };
-                let host_key = HostKeyConfig {
-                    accept_new: false,
-                    verifier: Some(&verifier),
-                    ..Default::default()
-                };
-                let mut panel =
-                    match SftpPanel::new_with_host_key(&profile, bastion.as_ref(), &host_key) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            let _ =
-                                tx_ui.send(ToUi::Error(format!("Не удалось подключиться: {e}")));
-                            return;
-                        }
+                let tx_panic = tx_ui.clone();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let verifier = move |prompt: &HostKeyPrompt| {
+                        tx_hk_prompt.send(prompt.clone()).is_ok()
+                            && rx_hk_answer
+                                .recv_timeout(Duration::from_secs(300))
+                                .unwrap_or(false)
                     };
-                let _ = tx_ui.send(ToUi::Status("SFTP-сессия установлена".to_string()));
-
-                // Список перерисовывается только при реальном изменении:
-                // постоянная перестройка ломала двойной щелчок по каталогу
-                // и сбрасывала прокрутку.
-                let mut last_listing: Option<(String, Vec<Entry>)> = None;
-                let mut last_error: Option<String> = None;
-
-                loop {
-                    panel.keepalive();
-                    // Ждём команду, но просыпаемся и сами, чтобы заметить
-                    // изменения каталога, сделанные снаружи.
-                    let first = match rx_sftp.recv_timeout(Duration::from_millis(1000)) {
-                        Ok(cmd) => Some(cmd),
-                        Err(mpsc::RecvTimeoutError::Timeout) => None,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    let host_key = HostKeyConfig {
+                        accept_new: false,
+                        verifier: Some(&verifier),
+                        ..Default::default()
                     };
-
-                    let mut changed = false;
-                    for cmd in first.into_iter().chain(rx_sftp.try_iter()) {
-                        changed = true;
-                        match run_sftp_command(&mut panel, &local_dir, cmd, &tx_ui) {
-                            Ok(msg) if !msg.is_empty() => {
-                                let _ = tx_ui.send(ToUi::Status(msg));
+                    let mut root_warning = None;
+                    let mut panel =
+                        match SftpPanel::new_with_host_key(&profile, bastion.as_ref(), &host_key) {
+                            Ok(p) => p,
+                            Err(e) if profile.ssh_options.su_to_root => {
+                                // Профиль просит root, но sudo/su не сработали
+                                // (нет сохранённого пароля, другой пароль,
+                                // политика sudo). Не показываем тупиковую
+                                // ошибку: открываем обычный SFTP, а повышение
+                                // можно повторить кнопкой «root».
+                                let mut user_profile = profile.clone();
+                                user_profile.ssh_options.su_to_root = false;
+                                match SftpPanel::new_with_host_key(
+                                    &user_profile,
+                                    bastion.as_ref(),
+                                    &host_key,
+                                ) {
+                                    Ok(p) => {
+                                        root_warning = Some(format!(
+                                        "SFTP открыт от имени пользователя. Root недоступен: {}",
+                                        crate::logging::sanitize(&e)
+                                    ));
+                                        p
+                                    }
+                                    Err(e2) => {
+                                        let _ = tx_ui.send(ToUi::Error(format!(
+                                            "Не удалось подключиться: {e2} (root: {e})"
+                                        )));
+                                        return;
+                                    }
+                                }
                             }
-                            Ok(_) => {}
                             Err(e) => {
-                                let _ = tx_ui.send(ToUi::Error(e));
+                                let _ = tx_ui
+                                    .send(ToUi::Error(format!("Не удалось подключиться: {e}")));
+                                return;
                             }
+                        };
+                    let root_active = panel.is_root();
+                    let _ = tx_ui.send(ToUi::RootMode(root_active));
+                    let _ = tx_ui.send(ToUi::Status(root_warning.unwrap_or_else(|| {
+                        if root_active {
+                            "SFTP-сессия установлена (root)".to_string()
+                        } else {
+                            "SFTP-сессия установлена".to_string()
                         }
-                    }
+                    })));
 
-                    match panel.remote_list() {
-                        Ok(files) => {
-                            let path = panel.remote_path();
-                            let listing_changed = changed
-                                || last_listing.as_ref().is_none_or(|(last_path, last_files)| {
-                                    last_path != &path || last_files != &files
-                                });
-                            if listing_changed {
-                                last_listing = Some((path.clone(), files.clone()));
-                                let _ = tx_ui.send(ToUi::Remote(files, path));
+                    // Список перерисовывается только при реальном изменении:
+                    // постоянная перестройка ломала двойной щелчок по каталогу
+                    // и сбрасывала прокрутку.
+                    let mut last_listing: Option<(String, Vec<Entry>)> = None;
+                    let mut last_error: Option<String> = None;
+
+                    loop {
+                        panel.keepalive();
+                        // Ждём команду, но просыпаемся и сами, чтобы заметить
+                        // изменения каталога, сделанные снаружи.
+                        let first = match rx_sftp.recv_timeout(Duration::from_millis(1000)) {
+                            Ok(cmd) => Some(cmd),
+                            Err(mpsc::RecvTimeoutError::Timeout) => None,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
+
+                        let mut changed = false;
+                        for cmd in first.into_iter().chain(rx_sftp.try_iter()) {
+                            changed = true;
+                            match run_sftp_command(&mut panel, &local_dir, cmd, &tx_ui) {
+                                Ok(msg) if !msg.is_empty() => {
+                                    let _ = tx_ui.send(ToUi::Status(msg));
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    let _ = tx_ui.send(ToUi::Error(e));
+                                }
                             }
-                            last_error = None;
                         }
-                        Err(e) => {
-                            if last_error.as_deref() != Some(e.as_str()) {
-                                last_error = Some(e.clone());
-                                let _ = tx_ui.send(ToUi::Error(e));
+
+                        match panel.remote_list() {
+                            Ok(files) => {
+                                let path = panel.remote_path();
+                                let listing_changed = changed
+                                    || last_listing.as_ref().is_none_or(
+                                        |(last_path, last_files)| {
+                                            last_path != &path || last_files != &files
+                                        },
+                                    );
+                                if listing_changed {
+                                    last_listing = Some((path.clone(), files.clone()));
+                                    let _ = tx_ui.send(ToUi::Remote(files, path));
+                                }
+                                last_error = None;
+                            }
+                            Err(e) => {
+                                if last_error.as_deref() != Some(e.as_str()) {
+                                    last_error = Some(e.clone());
+                                    let _ = tx_ui.send(ToUi::Error(e));
+                                }
                             }
                         }
                     }
+                }));
+                if outcome.is_err() {
+                    let log = crate::logging::crash_log_path().display().to_string();
+                    let _ = tx_panic.send(ToUi::Error(format!(
+                        "Внутренняя ошибка SFTP-потока. Подробности записаны в {log}"
+                    )));
                 }
             });
         }
@@ -362,15 +696,26 @@ impl SftpTab {
             let on_state = on_state.clone();
             let list_ref = remote_list.clone();
             let entries_ref = remote_entries.clone();
+            let root_active_out = root_active.clone();
+            let root_btn_out = root_btn.clone();
+            let tx_sftp_out = tx_sftp.clone();
+            let root_weak = root.downgrade();
 
+            // Состояние соединения должно жить между вызовами таймера:
+            // иначе ошибка отдельной операции (например, chmod) считалась
+            // ошибкой первичного подключения и помечала вкладку сбойной.
+            let mut connected = false;
             glib::timeout_add_local(Duration::from_millis(150), move || {
                 // До подтверждённого подключения любая ошибка — это ошибка
                 // начального соединения, а не сбой отдельной операции.
-                let mut connected = false;
                 loop {
                     match rx_ui.try_recv() {
                         Ok(ToUi::Remote(files, path)) => {
-                            let title = format!("Сервер: {path}");
+                            let title = if root_active_out.get() {
+                                format!("Сервер (root): {path}")
+                            } else {
+                                format!("Сервер: {path}")
+                            };
                             if remote_path.text().as_str() != title {
                                 // После входа в другой каталог выделяем «..»:
                                 // прежний номер строки может указывать в
@@ -412,6 +757,41 @@ impl SftpTab {
                             if !connected || crate::protocols::ssh::is_host_key_mismatch(&e) {
                                 on_state(SessionState::Failed(e.clone()));
                             }
+                            root_btn_out.set_label(if root_active_out.get() {
+                                "root ✓"
+                            } else {
+                                "root"
+                            });
+                        }
+                        Ok(ToUi::RootMode(active)) => {
+                            root_active_out.set(active);
+                            root_btn_out.set_label(if active { "root ✓" } else { "root" });
+                        }
+                        Ok(ToUi::FileText {
+                            name,
+                            content,
+                            editable,
+                        }) => {
+                            let save: Option<Rc<dyn Fn(String)>> = if editable {
+                                let tx = tx_sftp_out.clone();
+                                let save_name = name.clone();
+                                Some(Rc::new(move |text| {
+                                    let _ = tx.send(ToSftp::WriteText {
+                                        name: save_name.clone(),
+                                        content: text,
+                                    });
+                                }))
+                            } else {
+                                None
+                            };
+                            let parent = root_weak.upgrade().and_then(|w| parent_window(&w));
+                            show_text_window(
+                                parent,
+                                &format!("Сервер: {name}"),
+                                &content,
+                                editable,
+                                save,
+                            );
                         }
                         Err(_) => return glib::ControlFlow::Continue,
                     }
@@ -446,21 +826,26 @@ impl SftpTab {
         }
 
         // ---------------- Локальная панель ----------------
+        // Замыкание перечитывания создаётся внутри блока, а панели действий
+        // нужно снаружи: сохраняем его в ячейку.
+        let local_reload_slot: ReloadSlot = Rc::new(RefCell::new(None));
         {
             let dir = local_dir.clone();
             let list = local_list.clone();
             let path = local_path.clone();
             let entries = local_entries.clone();
             let tx = tx_sftp.clone();
+            let reload_slot = local_reload_slot.clone();
 
-            // Перечитать локальный каталог.
-            let reload = {
+            // Перечитать локальный каталог. Rc нужен и клавиатуре, и кнопкам
+            // панели действий, поэтому замыкание стирается до dyn Fn.
+            let reload: Rc<dyn Fn()> = {
                 let dir = dir.clone();
                 let list = list.clone();
                 let path = path.clone();
                 let entries = entries.clone();
-                move || {
-                    let current = dir.lock().unwrap().clone();
+                Rc::new(move || {
+                    let current = dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let files = list_local_dir(&current);
                     let title = format!("Локальный: {}", current.display());
                     if path.text().as_str() != title {
@@ -471,8 +856,9 @@ impl SftpTab {
                     fill_list(&list, &files);
                     path.set_text(&title);
                     *entries.borrow_mut() = files;
-                }
+                })
             };
+            *reload_slot.borrow_mut() = Some(reload.clone());
             reload();
 
             // Вход в каталог.
@@ -481,7 +867,7 @@ impl SftpTab {
                 let dir = dir.clone();
                 let entries = entries.clone();
                 Rc::new(move |index: i32| {
-                    let mut current = dir.lock().unwrap();
+                    let mut current = dir.lock().unwrap_or_else(|e| e.into_inner());
                     if index <= 0 {
                         // «..» — в родительский каталог.
                         if let Some(parent) = current.parent() {
@@ -561,7 +947,8 @@ impl SftpTab {
                             for item in items {
                                 match item {
                                     ClipItem::Local(name) => {
-                                        let current = dir.lock().unwrap().clone();
+                                        let current =
+                                            dir.lock().unwrap_or_else(|e| e.into_inner()).clone();
                                         let src = current.join(&name);
                                         let dst = current.join(unique_copy_name(&current, &name));
                                         match std::fs::copy(&src, &dst) {
@@ -573,7 +960,10 @@ impl SftpTab {
                                         }
                                     }
                                     ClipItem::Remote(name) => {
-                                        let to = dir.lock().unwrap().join(&name);
+                                        let to = dir
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .join(&name);
                                         let tx = tx.clone();
                                         let send_name = name.clone();
                                         let send = Rc::new(move || {
@@ -600,7 +990,10 @@ impl SftpTab {
                         Some("Delete") => {
                             // Удалить выделенный объект.
                             if let Some(entry) = selected {
-                                let path = dir.lock().unwrap().join(&entry.name);
+                                let path = dir
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .join(&entry.name);
                                 let name = entry.name.clone();
                                 let reload = reload.clone();
                                 let status = status.clone();
@@ -620,12 +1013,30 @@ impl SftpTab {
                             return glib::Propagation::Stop;
                         }
                         Some("BackSpace") => {
-                            let mut current = dir.lock().unwrap();
+                            let mut current = dir.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(parent) = current.parent() {
                                 *current = parent.to_path_buf();
                             }
                             drop(current);
                             reload();
+                            return glib::Propagation::Stop;
+                        }
+                        Some("F3") | Some("F4") => {
+                            // F3 — просмотр, F4 — правка локального файла.
+                            if let Some(entry) = selected {
+                                if entry.is_dir {
+                                    status.set_text("Для каталога просмотр/правка недоступны");
+                                    return glib::Propagation::Stop;
+                                }
+                                let path = dir
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .join(&entry.name);
+                                let editable = key.name().as_deref() == Some("F4");
+                                let reload = reload.clone();
+                                let status = status.clone();
+                                open_local_text(parent, &path, editable, reload, status);
+                            }
                             return glib::Propagation::Stop;
                         }
                         Some("F5") => {
@@ -662,8 +1073,10 @@ impl SftpTab {
                             }
                             return glib::Propagation::Stop;
                         }
-                        Some("F6") => {
-                            // Переименовать локально.
+                        Some("F2") | Some("F6") => {
+                            // Переименовать локально. F2 — привычная
+                            // клавиша переименования в файловых менеджерах,
+                            // F6 оставлена для совместимости.
                             if let Some(entry) = selected {
                                 let name = entry.name;
                                 let initial = name.clone();
@@ -681,8 +1094,14 @@ impl SftpTab {
                                             status.set_text("Недопустимое имя файла");
                                             return;
                                         }
-                                        let from = dir.lock().unwrap().join(&name);
-                                        let to = dir.lock().unwrap().join(&new_name);
+                                        let from = dir
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .join(&name);
+                                        let to = dir
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .join(&new_name);
                                         if from == to {
                                             return;
                                         }
@@ -752,7 +1171,8 @@ impl SftpTab {
                                         status.set_text("Недопустимое имя каталога");
                                         return;
                                     }
-                                    let path = dir.lock().unwrap().join(&name);
+                                    let path =
+                                        dir.lock().unwrap_or_else(|e| e.into_inner()).join(&name);
                                     match std::fs::create_dir(&path) {
                                         Ok(()) => {
                                             status.set_text(&format!("Каталог {name} создан"));
@@ -768,7 +1188,10 @@ impl SftpTab {
                         Some("F8") => {
                             // Удалить локально (с подтверждением).
                             if let Some(entry) = selected {
-                                let path = dir.lock().unwrap().join(&entry.name);
+                                let path = dir
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .join(&entry.name);
                                 let name = entry.name.clone();
                                 let reload = reload.clone();
                                 let status = status.clone();
@@ -863,6 +1286,30 @@ impl SftpTab {
                             let _ = tx.send(ToSftp::CdUp);
                             return glib::Propagation::Stop;
                         }
+                        Some("F3") | Some("F4") => {
+                            // F3 — просмотр, F4 — правка файла на сервере.
+                            if let Some(entry) = selected {
+                                if entry.is_dir {
+                                    status.set_text("Для каталога просмотр/правка недоступны");
+                                    return glib::Propagation::Stop;
+                                }
+                                let editable = key.name().as_deref() == Some("F4");
+                                let name = entry.name;
+                                if tx
+                                    .send(ToSftp::ReadText {
+                                        name: name.clone(),
+                                        editable,
+                                    })
+                                    .is_ok()
+                                {
+                                    status.set_text(&format!(
+                                        "Чтение {name}{}…",
+                                        if editable { " для правки" } else { "" }
+                                    ));
+                                }
+                            }
+                            return glib::Propagation::Stop;
+                        }
                         Some("F5") => {
                             if let Some(entry) = selected {
                                 if entry.is_dir {
@@ -872,7 +1319,7 @@ impl SftpTab {
                                     return glib::Propagation::Stop;
                                 }
                                 let name = entry.name;
-                                let to = local_dir.lock().unwrap().join(&name);
+                                let to = local_dir.lock().unwrap_or_else(|e| e.into_inner()).join(&name);
                                 let tx = tx.clone();
                                 let send_name = name.clone();
                                 let send = Rc::new(move || {
@@ -891,8 +1338,8 @@ impl SftpTab {
                             }
                             return glib::Propagation::Stop;
                         }
-                        Some("F6") => {
-                            // Переименовать на сервере.
+                        Some("F2") | Some("F6") => {
+                            // Переименовать на сервере (F2 или F6).
                             if let Some(entry) = selected {
                                 let name = entry.name;
                                 let initial = name.clone();
@@ -1045,6 +1492,83 @@ impl SftpTab {
                 glib::Propagation::Proceed
             });
             root.add_controller(controller);
+        }
+
+        // ---------------- Кнопки действий и активная панель ----------------
+        let active_remote = Rc::new(Cell::new(true));
+        {
+            let active = active_remote.clone();
+            let focus = gtk4::EventControllerFocus::new();
+            focus.connect_enter(move |_| active.set(false));
+            local_list.add_controller(focus);
+
+            let active = active_remote.clone();
+            let focus = gtk4::EventControllerFocus::new();
+            focus.connect_enter(move |_| active.set(true));
+            remote_list.add_controller(focus);
+        }
+
+        {
+            let local_reload = local_reload_slot
+                .borrow()
+                .clone()
+                .expect("локальная панель инициализирована");
+            let local_ctx = Rc::new(BarPane {
+                remote: false,
+                list: local_list.clone(),
+                entries: local_entries.clone(),
+                tx: tx_sftp.clone(),
+                local_dir: local_dir.clone(),
+                remote_entries: remote_entries.clone(),
+                status: status.clone(),
+                reload: local_reload.clone(),
+            });
+            let remote_ctx = Rc::new(BarPane {
+                remote: true,
+                list: remote_list.clone(),
+                entries: remote_entries.clone(),
+                tx: tx_sftp.clone(),
+                local_dir: local_dir.clone(),
+                remote_entries: remote_entries.clone(),
+                status: status.clone(),
+                reload: local_reload,
+            });
+
+            for (button, action) in [
+                (f2, BarAction::Rename),
+                (f3, BarAction::View),
+                (f4, BarAction::Edit),
+                (f5, BarAction::Copy),
+                (f6, BarAction::Rename),
+                (f7, BarAction::Mkdir),
+                (f8, BarAction::Delete),
+            ] {
+                let local_ctx = local_ctx.clone();
+                let remote_ctx = remote_ctx.clone();
+                let active = active_remote.clone();
+                let local_list = local_list.clone();
+                let remote_list = remote_list.clone();
+                button.connect_clicked(move |_| {
+                    let (ctx, list) = if active.get() {
+                        (remote_ctx.clone(), remote_list.clone())
+                    } else {
+                        (local_ctx.clone(), local_list.clone())
+                    };
+                    list.grab_focus();
+                    ctx.run(action);
+                });
+            }
+
+            {
+                let tx = tx_sftp.clone();
+                refresh_btn.connect_clicked(move |_| {
+                    let _ = tx.send(ToSftp::Refresh);
+                });
+            }
+            {
+                let on_close = on_close.clone();
+                f10.connect_clicked(move |_| on_close());
+            }
         }
 
         // Первичная загрузка удалённого каталога.
@@ -1318,6 +1842,408 @@ fn confirm(parent: Option<gtk4::Window>, title: &str, message: &str, on_ok: Rc<d
         dialog.close();
     });
     dialog.present();
+}
+
+/// Переименование локального файла (кнопка F2/F6).
+fn rename_local(
+    parent: Option<gtk4::Window>,
+    dir: Arc<Mutex<PathBuf>>,
+    reload: Rc<dyn Fn()>,
+    status: Label,
+    entry: &Entry,
+) {
+    let name = entry.name.clone();
+    let initial = name.clone();
+    let confirm_parent = parent.clone();
+    ask_text(
+        parent,
+        "Переименовать",
+        "Новое имя:",
+        &initial,
+        Rc::new(move |new_name| {
+            if !valid_name(&new_name) {
+                status.set_text("Недопустимое имя файла");
+                return;
+            }
+            let from = dir.lock().unwrap_or_else(|e| e.into_inner()).join(&name);
+            let to = dir
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .join(&new_name);
+            if from == to {
+                return;
+            }
+            if to.exists() {
+                // На регистронезависимой ФС `to` может указывать на тот же
+                // объект, что и `from`; удалять его нельзя.
+                if let (Ok(from_real), Ok(to_real)) =
+                    (std::fs::canonicalize(&from), std::fs::canonicalize(&to))
+                {
+                    if from_real == to_real {
+                        return;
+                    }
+                }
+                let reload = reload.clone();
+                let status = status.clone();
+                confirm(
+                    confirm_parent.clone(),
+                    "Перезаписать объект?",
+                    &format!("{new_name} уже существует."),
+                    Rc::new(move || {
+                        let _ = remove_local(&to);
+                        match std::fs::rename(&from, &to) {
+                            Ok(()) => {
+                                status.set_text(&format!("Переименовано в {new_name}"));
+                                reload();
+                            }
+                            Err(e) => status.set_text(&format!("Переименование: {e}")),
+                        }
+                    }),
+                );
+            } else {
+                match std::fs::rename(&from, &to) {
+                    Ok(()) => {
+                        status.set_text(&format!("Переименовано в {new_name}"));
+                        reload();
+                    }
+                    Err(e) => status.set_text(&format!("Переименование: {e}")),
+                }
+            }
+        }),
+    );
+}
+
+/// Переименование файла на сервере (кнопка F2/F6).
+fn rename_remote(parent: Option<gtk4::Window>, tx: mpsc::Sender<ToSftp>, entry: &Entry) {
+    let name = entry.name.clone();
+    let initial = name.clone();
+    ask_text(
+        parent,
+        "Переименовать на сервере",
+        "Новое имя:",
+        &initial,
+        Rc::new(move |new_name| {
+            if !valid_name(&new_name) || new_name == name {
+                return;
+            }
+            let _ = tx.send(ToSftp::Rename(name.clone(), new_name));
+        }),
+    );
+}
+
+/// Создание локального каталога.
+fn mkdir_local(
+    parent: Option<gtk4::Window>,
+    dir: Arc<Mutex<PathBuf>>,
+    reload: Rc<dyn Fn()>,
+    status: Label,
+) {
+    ask_text(
+        parent,
+        "Создать каталог",
+        "Имя каталога:",
+        "new-folder",
+        Rc::new(move |name| {
+            if !valid_name(&name) {
+                status.set_text("Недопустимое имя каталога");
+                return;
+            }
+            let path = dir.lock().unwrap_or_else(|e| e.into_inner()).join(&name);
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    status.set_text(&format!("Каталог {name} создан"));
+                    reload();
+                }
+                Err(e) => status.set_text(&format!("Создание каталога {name}: {e}")),
+            }
+        }),
+    );
+}
+
+/// Создание каталога на сервере.
+fn mkdir_remote(parent: Option<gtk4::Window>, tx: mpsc::Sender<ToSftp>) {
+    ask_text(
+        parent,
+        "Создать каталог на сервере",
+        "Имя каталога:",
+        "new-folder",
+        Rc::new(move |name| {
+            if valid_name(&name) {
+                let _ = tx.send(ToSftp::Mkdir(name));
+            }
+        }),
+    );
+}
+
+/// Удаление локального объекта с подтверждением.
+fn delete_local(
+    parent: Option<gtk4::Window>,
+    dir: Arc<Mutex<PathBuf>>,
+    reload: Rc<dyn Fn()>,
+    status: Label,
+    entry: &Entry,
+) {
+    let path = dir
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .join(&entry.name);
+    let name = entry.name.clone();
+    confirm(
+        parent,
+        "Удалить объект?",
+        &format!("{name} будет удалён без возможности восстановления."),
+        Rc::new(move || match remove_local(&path) {
+            Ok(()) => {
+                status.set_text(&format!("Удалено: {name}"));
+                reload();
+            }
+            Err(e) => status.set_text(&format!("Удаление {name}: {e}")),
+        }),
+    );
+}
+
+/// Удаление объекта на сервере с подтверждением.
+fn delete_remote(parent: Option<gtk4::Window>, tx: mpsc::Sender<ToSftp>, entry: &Entry) {
+    let name = entry.name.clone();
+    confirm(
+        parent,
+        "Удалить объект на сервере?",
+        &format!("{name} будет удалён без возможности восстановления."),
+        Rc::new(move || {
+            let _ = tx.send(ToSftp::Remove(name.clone()));
+        }),
+    );
+}
+
+/// Копирование локального файла на сервер (F5 на локальной панели).
+fn copy_local_to_remote(
+    parent: Option<gtk4::Window>,
+    tx: mpsc::Sender<ToSftp>,
+    remote_entries: Rc<RefCell<Vec<Entry>>>,
+    status: Label,
+    entry: &Entry,
+) {
+    let name = entry.name.clone();
+    let send_name = name.clone();
+    let tx_send = tx.clone();
+    let send: Rc<dyn Fn()> = Rc::new(move || {
+        let _ = tx_send.send(ToSftp::Upload(send_name.clone()));
+    });
+    if remote_entries
+        .borrow()
+        .iter()
+        .any(|entry| entry.name == name)
+    {
+        confirm(
+            parent,
+            "Перезаписать файл на сервере?",
+            &format!("{name} уже существует в текущем каталоге сервера."),
+            send,
+        );
+    } else {
+        status.set_text(&format!("Загрузка {name} на сервер…"));
+        send();
+    }
+}
+
+/// Копирование файла с сервера в локальный каталог (F5 на удалённой панели).
+fn copy_remote_to_local(
+    parent: Option<gtk4::Window>,
+    tx: mpsc::Sender<ToSftp>,
+    local_dir: Arc<Mutex<PathBuf>>,
+    status: Label,
+    entry: &Entry,
+) {
+    let name = entry.name.clone();
+    let to = local_dir
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .join(&name);
+    let send_name = name.clone();
+    let tx_send = tx.clone();
+    let send: Rc<dyn Fn()> = Rc::new(move || {
+        let _ = tx_send.send(ToSftp::Download(send_name.clone()));
+    });
+    if to.exists() {
+        confirm(
+            parent,
+            "Перезаписать локальный файл?",
+            &format!("{name} уже существует в локальном каталоге."),
+            send,
+        );
+    } else {
+        status.set_text(&format!("Скачивание {name}…"));
+        send();
+    }
+}
+
+/// Открывает локальный текстовый файл во встроенном просмотрщике/редакторе.
+fn open_local_text(
+    parent: Option<gtk4::Window>,
+    path: &std::path::Path,
+    editable: bool,
+    reload: Rc<dyn Fn()>,
+    status: Label,
+) {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => {
+            status.set_text(&format!("{}: {e}", path.display()));
+            return;
+        }
+    };
+    if meta.len() > crate::ui::sftp_client::MAX_TEXT_FILE as u64 {
+        status.set_text(&format!(
+            "{}: файл слишком большой для просмотра/правки ({} байт)",
+            path.display(),
+            meta.len()
+        ));
+        return;
+    }
+    let content = match std::fs::read(path)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| String::from_utf8(bytes).map_err(|_| "не UTF-8".to_string()))
+    {
+        Ok(text) => text,
+        Err(e) => {
+            status.set_text(&format!("{}: {e}", path.display()));
+            return;
+        }
+    };
+    let save: Option<Rc<dyn Fn(String)>> = if editable {
+        let path = path.to_path_buf();
+        let display = path.display().to_string();
+        Some(Rc::new(move |text| {
+            match std::fs::write(&path, text.as_bytes()) {
+                Ok(()) => {
+                    status.set_text(&format!("Файл {display} сохранён"));
+                    reload();
+                }
+                Err(e) => status.set_text(&format!("Запись {display}: {e}")),
+            }
+        }))
+    } else {
+        None
+    };
+    show_text_window(
+        parent,
+        &format!("Локальный: {}", path.display()),
+        &content,
+        editable,
+        save,
+    );
+}
+
+/// Показывает текст в отдельном окне; для F4 добавляет кнопку сохранения.
+fn show_text_window(
+    parent: Option<gtk4::Window>,
+    title: &str,
+    content: &str,
+    editable: bool,
+    on_save: Option<Rc<dyn Fn(String)>>,
+) {
+    let window = gtk4::Window::builder()
+        .title(title)
+        .default_width(800)
+        .default_height(600)
+        .build();
+    if let Some(parent) = parent.as_ref() {
+        window.set_transient_for(Some(parent));
+    }
+    let root = GtkBox::new(gtk4::Orientation::Vertical, 0);
+    let view = gtk4::TextView::new();
+    view.set_editable(editable);
+    view.set_monospace(true);
+    view.set_wrap_mode(gtk4::WrapMode::WordChar);
+    view.buffer().set_text(content);
+    let scrolled = ScrolledWindow::new();
+    scrolled.set_child(Some(&view));
+    scrolled.set_vexpand(true);
+    root.append(&scrolled);
+
+    let buttons = GtkBox::new(gtk4::Orientation::Horizontal, 8);
+    for m in ["margin-top", "margin-bottom", "margin-start", "margin-end"] {
+        buttons.set_property(m, 8);
+    }
+    buttons.set_halign(gtk4::Align::End);
+    if let Some(on_save) = on_save {
+        let save = gtk4::Button::with_label("Сохранить");
+        save.add_css_class("suggested-action");
+        {
+            let window = window.clone();
+            let view = view.clone();
+            save.connect_clicked(move |_| {
+                let buffer = view.buffer();
+                let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+                on_save(text.to_string());
+                window.close();
+            });
+        }
+        buttons.append(&save);
+    }
+    let close = gtk4::Button::with_label("Закрыть");
+    {
+        let window = window.clone();
+        close.connect_clicked(move |_| window.close());
+    }
+    buttons.append(&close);
+    root.append(&buttons);
+    window.set_child(Some(&root));
+    window.present();
+    view.grab_focus();
+}
+
+/// Диалог ввода пароля для переключения SFTP на root.
+fn ask_password(parent: Option<gtk4::Window>, title: &str, label: &str, on_ok: Rc<dyn Fn(String)>) {
+    let window = gtk4::Window::builder()
+        .title(title)
+        .modal(true)
+        .default_width(400)
+        .resizable(false)
+        .build();
+    if let Some(parent) = parent.as_ref() {
+        window.set_transient_for(Some(parent));
+    }
+    let content = GtkBox::new(gtk4::Orientation::Vertical, 8);
+    for m in ["margin-top", "margin-bottom", "margin-start", "margin-end"] {
+        content.set_property(m, 12);
+    }
+    let caption = Label::new(Some(label));
+    caption.set_xalign(0.0);
+    content.append(&caption);
+    let entry = gtk4::PasswordEntry::new();
+    entry.set_activates_default(true);
+    content.append(&entry);
+    let buttons = GtkBox::new(gtk4::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk4::Align::End);
+    let cancel = gtk4::Button::with_label("Отмена");
+    let ok = gtk4::Button::with_label("OK");
+    ok.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&ok);
+    content.append(&buttons);
+    window.set_child(Some(&content));
+    window.set_default_widget(Some(&ok));
+    {
+        let window = window.clone();
+        cancel.connect_clicked(move |_| window.close());
+    }
+    {
+        let window = window.clone();
+        let entry = entry.clone();
+        let on_ok = on_ok.clone();
+        ok.connect_clicked(move |_| {
+            let password = entry.text().to_string();
+            window.close();
+            on_ok(password);
+        });
+    }
+    {
+        let ok = ok.clone();
+        entry.connect_activate(move |_| ok.emit_clicked());
+    }
+    window.present();
+    entry.grab_focus();
 }
 
 /// Удаляет локальный файл или каталог (каталог — рекурсивно).

@@ -1,5 +1,5 @@
 Name:           remotix
-Version:        1.11.0
+Version:        1.12.0
 Release:        1%{?dist}
 Summary:        Клиент удалённого доступа (RDP/SSH) для РЕД ОС
 License:        MIT
@@ -67,6 +67,14 @@ install -Dm644 LICENSE %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
 %{_datadir}/metainfo/remotix.metainfo.xml
 
 %changelog
+* Tue Dec 08 2026 Remotix Team <flytimopheev@gmail.com> - 1.12.0
+- RDP: полный экран, Ctrl+Alt+Enter и запрос разрешения текущего монитора
+- RDP: Refresh Rect и автоперерисовка против чёрного экрана и «TLS 0 к/с»
+- RDP: исправлен буфер обмена, подсказка про TLS-сертификат, индикатор «кадр/с»
+- SFTP: переключение на root в открытой сессии, панель F2-F10, просмотр и правка
+- Сниппеты: десять практичных примеров при первом запуске
+- Терминал: Ctrl+Shift+C копирует выделенный фрагмент
+- Диагностика: logs/crash.log с backtrace и перехват падений RDP/SFTP
 * Fri Dec 04 2026 Remotix Team <flytimopheev@gmail.com> - 1.11.0
 - RDP: переадресация домашнего каталога и виртуального PostScript-принтера
 - RDP: проверка TLS-сертификата по системным корням, явное отключение в профиле

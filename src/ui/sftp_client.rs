@@ -40,6 +40,9 @@ pub struct SftpPanel {
     dir_cache: HashMap<String, bool>,
 }
 
+/// Максимальный размер файла для встроенного просмотрщика/редактора.
+pub const MAX_TEXT_FILE: usize = 1024 * 1024;
+
 impl SftpPanel {
     pub fn new(profile: &Profile) -> Result<Self, String> {
         Self::new_with_host_key(
@@ -472,6 +475,98 @@ impl SftpPanel {
         }
     }
 
+    /// Текущий backend работает от root.
+    pub fn is_root(&self) -> bool {
+        matches!(self.backend, Some(Backend::Root(_)))
+    }
+
+    /// Переключает существующую SSH-сессию на SFTP от root.
+    ///
+    /// Отдельный `sftp-server` запускается через sudo/su в новом канале; сама
+    /// SSH-сессия и проверка ключа хоста повторно не выполняются. Это важно
+    /// для сценария заказчика: вход обычным администратором, затем `su`/sudo
+    /// и доступ ко всем каталогам, включая `/root`.
+    pub fn use_root(&mut self, password: Option<&str>) -> Result<(), String> {
+        let mut root = {
+            let session = self.session.as_ref().ok_or("SSH-сессия не открыта")?;
+            RootSftp::connect(session, password)?
+        };
+        let dir = root
+            .realpath("/root")
+            .unwrap_or_else(|_| "/root".to_string());
+        self.backend = Some(Backend::Root(root));
+        self.remote_dir = dir;
+        self.dir_cache.clear();
+        Ok(())
+    }
+
+    /// Возвращает обычный SFTP от имени вошедшего пользователя.
+    pub fn use_user(&mut self) -> Result<(), String> {
+        let (sftp, dir) = {
+            let session = self.session.as_ref().ok_or("SSH-сессия не открыта")?;
+            let sftp = session.sftp().map_err(|e| e.to_string())?;
+            let dir = sftp
+                .realpath(Path::new("."))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "/".to_string());
+            (sftp, dir)
+        };
+        self.backend = Some(Backend::Sftp(sftp));
+        self.remote_dir = dir;
+        self.dir_cache.clear();
+        Ok(())
+    }
+
+    /// Читает удалённый файл как UTF-8 для встроенного просмотрщика.
+    pub fn read_text(&mut self, name: &str) -> Result<String, String> {
+        let remote = Path::new(&self.remote_dir).join(name);
+        let bytes = match self.backend.as_mut() {
+            Some(Backend::Root(root)) => {
+                root.read_file(&remote.to_string_lossy(), MAX_TEXT_FILE)?
+            }
+            Some(Backend::Sftp(sftp)) => {
+                let size = sftp.stat(&remote).ok().and_then(|s| s.size).unwrap_or(0);
+                if size > MAX_TEXT_FILE as u64 {
+                    return Err(format!(
+                        "Файл {name} слишком большой для просмотра/правки ({} байт, максимум {})",
+                        size, MAX_TEXT_FILE
+                    ));
+                }
+                let file = sftp
+                    .open(&remote)
+                    .map_err(|e| format!("открытие {name}: {e}"))?;
+                let mut bytes = Vec::new();
+                file.take(MAX_TEXT_FILE as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| format!("чтение {name}: {e}"))?;
+                if bytes.len() > MAX_TEXT_FILE {
+                    return Err(format!("Файл {name} слишком большой для просмотра/правки"));
+                }
+                bytes
+            }
+            None => return Err("SFTP-сессия не открыта".to_string()),
+        };
+        String::from_utf8(bytes).map_err(|_| format!("{name}: файл не является текстом UTF-8"))
+    }
+
+    /// Сохраняет текст в удалённый файл (перезаписывает содержимое).
+    pub fn write_text(&mut self, name: &str, text: &str) -> Result<(), String> {
+        let remote = Path::new(&self.remote_dir).join(name);
+        let data = text.as_bytes();
+        match self.backend.as_mut() {
+            Some(Backend::Root(root)) => root.write_file(&remote.to_string_lossy(), data),
+            Some(Backend::Sftp(sftp)) => {
+                let mut file = sftp
+                    .create(&remote)
+                    .map_err(|e| format!("создание {name}: {e}"))?;
+                file.write_all(data)
+                    .and_then(|_| file.flush())
+                    .map_err(|e| format!("запись {name}: {e}"))
+            }
+            None => Err("SFTP-сессия не открыта".to_string()),
+        }
+    }
+
     /// Копирование файла на сервере (в пределах текущего каталога).
     pub fn copy(&mut self, from: &str, to: &str) -> Result<(), String> {
         self.copy_with_progress(from, to, &mut |_, _| {})
@@ -748,11 +843,20 @@ mod tests {
             verifier: None,
         };
         let mut profile = test_profile();
-        profile.ssh_options.su_to_root = true;
+        // Сценарий заказчика: сначала вход обычным администратором, затем
+        // повышение до root уже поверх открытой SSH-сессии.
+        profile.ssh_options.su_to_root = false;
         profile.root_password = Some(SecretString::from(root_password));
 
         let mut panel =
-            SftpPanel::new_with_host_key(&profile, None, &host_key).expect("root SFTP через su");
+            SftpPanel::new_with_host_key(&profile, None, &host_key).expect("SFTP администратора");
+        assert!(!panel.is_root(), "до повышения backend должен быть обычным");
+        assert_ne!(panel.remote_path(), "/root");
+
+        panel
+            .use_root(profile.root_password.as_ref().map(|p| p.expose_secret()))
+            .expect("переключение SFTP на root");
+        assert!(panel.is_root(), "после повышения backend должен быть root");
         assert_eq!(panel.remote_path(), "/root");
 
         let dir = format!("remotix-test-{}", std::process::id());
@@ -763,17 +867,49 @@ mod tests {
         let local = std::env::temp_dir().join(format!("{dir}.txt"));
         std::fs::write(&local, b"root sftp").expect("временный файл");
         panel.upload(&local, "probe.txt").expect("загрузка в /root");
+        assert_eq!(
+            panel.read_text("probe.txt").expect("просмотр из /root"),
+            "root sftp"
+        );
+
+        panel
+            .write_text("probe.txt", "root sftp edited")
+            .expect("правка файла в /root");
+        assert_eq!(
+            panel.read_text("probe.txt").expect("повторный просмотр"),
+            "root sftp edited"
+        );
+
+        panel
+            .rename("probe.txt", "renamed.txt")
+            .expect("переименование в /root");
+        panel
+            .copy("renamed.txt", "copied.txt")
+            .expect("копирование в /root");
+        assert_eq!(
+            panel.read_text("copied.txt").expect("просмотр копии"),
+            "root sftp edited"
+        );
+
         let downloaded = std::env::temp_dir().join(format!("{dir}.down"));
         panel
-            .download("probe.txt", &downloaded)
+            .download("renamed.txt", &downloaded)
             .expect("скачивание из /root");
         assert_eq!(
             std::fs::read(&downloaded).expect("прочитанный файл"),
-            b"root sftp"
+            b"root sftp edited"
         );
-        panel.remove("probe.txt").expect("удаление файла");
+        panel.remove("renamed.txt").expect("удаление файла");
+        panel.remove("copied.txt").expect("удаление копии");
         panel.cd_up().expect("выход из каталога");
         panel.remove(&dir).expect("удаление каталога");
+
+        panel.use_user().expect("возврат к SFTP администратора");
+        assert!(
+            !panel.is_root(),
+            "после возврата backend должен быть обычным"
+        );
+        assert_ne!(panel.remote_path(), "/root");
 
         let _ = std::fs::remove_file(local);
         let _ = std::fs::remove_file(downloaded);
