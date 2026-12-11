@@ -872,8 +872,19 @@ impl_as_any!(FileRedirectionBackend);
 impl RdpdrBackend for FileRedirectionBackend {
     fn handle_server_device_announce_response(
         &mut self,
-        _pdu: ServerDeviceAnnounceResponse,
+        pdu: ServerDeviceAnnounceResponse,
     ) -> PduResult<()> {
+        if pdu.result_code == NtStatus::SUCCESS {
+            logging::rdp_info(&format!(
+                "RDPDR: сервер принял устройство device_id={}",
+                pdu.device_id
+            ));
+        } else {
+            logging::rdp_warn(&format!(
+                "RDPDR: сервер отклонил устройство device_id={} (статус {:?})",
+                pdu.device_id, pdu.result_code
+            ));
+        }
         Ok(())
     }
 

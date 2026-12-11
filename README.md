@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-%D0%A0%D0%95%D0%94%20%D0%9E%D0%A1%207%20%7C%208-crimson?style=flat-square)](#-установка)
 [![CI](https://github.com/flytimopheev-sketch/remotix/actions/workflows/build-rpm.yml/badge.svg?branch=main)](https://github.com/flytimopheev-sketch/remotix/actions/workflows/build-rpm.yml)
-[![Release](https://img.shields.io/badge/release-1.12.0-blue?style=flat-square)](https://github.com/flytimopheev-sketch/remotix/releases)
+[![Release](https://img.shields.io/badge/release-1.12.1-blue?style=flat-square)](https://github.com/flytimopheev-sketch/remotix/releases)
 
 Единый интерфейс для подключения к удалённым рабочим столам и серверам.
 Написан на Rust + GTK4, работает **полностью офлайн**: без облака, без телеметрии,
@@ -51,8 +51,9 @@ Remotix — это «одно окно» для всех удалённых по
 | Генератор паролей в редакторе профиля (`OsRng`, 20 символов) | ✅ готово |
 | Палитры терминала: тёмная, светлая, Solarized, Dracula, Nord, Gruvbox | ✅ готово |
 | **RDP: просмотрщик удалённого рабочего стола (IronRDP, NLA/CredSSP)** | ✅ готово |
-| RDP: проверка TLS-сертификата, явное отключение для самоподписанных | ✅ готово |
-| RDP: переадресация домашней папки (RDPDR) и виртуального PostScript-принтера | ✅ готово |
+| RDP: отдельное полноэкранное окно (`F11`, `Ctrl+Alt+Enter`) | ✅ готово |
+| RDP: проверка TLS-сертификата и явное доверие серверу по кнопке | ✅ готово |
+| RDP: переадресация домашней папки (RDPDR, включена по умолчанию) и PostScript-принтера | ✅ готово |
 | RDP: исправлены правая кнопка, двойной клик и доменный вход администратора | ✅ готово |
 | SFTP: две панели, F5–F8, диалоги, прогресс передачи и безопасные копии | ✅ готово |
 | SFTP от root через `sudo`/`su` (OpenSSH `sftp-server`) | ✅ готово |
@@ -117,7 +118,7 @@ Remotix — это «одно окно» для всех удалённых по
 ### Готовый RPM-пакет
 
 ```bash
-sudo dnf install ./remotix-1.12.0-1.x86_64.rpm
+sudo dnf install ./remotix-1.12.1-1.x86_64.rpm
 ```
 
 После установки Remotix появляется в меню приложений («Сеть → Remotix»),
@@ -133,9 +134,11 @@ sudo dnf install ./remotix-1.12.0-1.x86_64.rpm
 | `/usr/share/metainfo/remotix.metainfo.xml` | метаданные AppStream |
 | `/usr/share/licenses/remotix/LICENSE` | текст лицензии |
 
-Зависимости: `gtk4` и OpenSSL (`libcrypto`/`libssl`). `libssh2` собирается
-статически из `vendor/` и отдельного пакета не требует. Пакет `vte291-gtk4`
-желателен, но не обязателен: без него SSH-терминал работает в упрощённом режиме.
+Зависимости: `gtk4`, `ca-certificates` и OpenSSL (`libcrypto`/`libssl`).
+`ca-certificates` нужен rustls для проверки TLS-сертификата RDP-сервера.
+`libssh2` собирается статически из `vendor/` и отдельного пакета не требует.
+Пакет `vte291-gtk4` желателен, но не обязателен: без него SSH-терминал
+работает в упрощённом режиме.
 
 ### Готовые пакеты из релизов
 
@@ -144,7 +147,7 @@ sudo dnf install ./remotix-1.12.0-1.x86_64.rpm
 
 <p align="center">
   <a href="https://github.com/flytimopheev-sketch/remotix/releases">
-    <img src="https://img.shields.io/badge/releases-1.12.0-blue?style=flat-square" alt="Releases">
+    <img src="https://img.shields.io/badge/releases-1.12.1-blue?style=flat-square" alt="Releases">
   </a>
 </p>
 

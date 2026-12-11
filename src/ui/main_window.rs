@@ -1880,10 +1880,93 @@ impl MainWindow {
             })
         };
 
-        let viewer = RdpViewer::new(profile, on_state);
+        // Явное доверие сертификату: пользователь нажал кнопку в ошибке
+        // подключения. Сохраняем решение в профиле (если он создан в базе),
+        // закрываем неудачную вкладку и переподключаемся. Проверка TLS не
+        // отключается ни автоматически, ни без нажатия пользователя.
+        let on_trust_certificate = {
+            let win = self.clone();
+            let title = title.clone();
+            Rc::new(move |trusted: Profile| {
+                win.remember_trusted_rdp_certificate(&trusted);
+                win.close_session_by_title(&title);
+                win.open_rdp_session(trusted);
+            })
+        };
+
+        let viewer = RdpViewer::new(profile, on_state, on_trust_certificate);
         self.append_session(&title, "computer-symbolic", viewer.root());
         self.track_tab(&title, restore_id, RestoreKind::Rdp);
         self.set_status(&format!("{title}: подключение…"));
+    }
+
+    /// Сохраняет явное разрешение не проверять TLS-сертификат RDP-сервера.
+    ///
+    /// Вызывается только после нажатия пользователем кнопки доверия в
+    /// просмотрщике. Для временных профилей (id 0) значение действует в
+    /// пределах текущей сессии.
+    fn remember_trusted_rdp_certificate(&self, profile: &Profile) {
+        if profile.id <= 0 {
+            self.set_status(&format!(
+                "{}: сертификат принят только для этой сессии (профиль не сохранён)",
+                profile.host
+            ));
+            return;
+        }
+
+        let key = self.state.unlocked_key();
+        let update = crate::models::NewProfile {
+            name: profile.name.clone(),
+            protocol: Some(profile.protocol),
+            host: profile.host.clone(),
+            port: profile.port,
+            username: profile.username.clone(),
+            password: profile.password.clone(),
+            ssh_key_path: profile.ssh_key_path.clone(),
+            ssh_key_passphrase: profile.ssh_key_passphrase.clone(),
+            root_password: profile.root_password.clone(),
+            group_id: profile.group_id,
+            bastion_profile_id: profile.bastion_profile_id,
+            bastion_ref: None,
+            tags: profile.tags.clone(),
+            icon: profile.icon.clone(),
+            notes: profile.notes.clone(),
+            mac_address: profile.mac_address.clone(),
+            rdp_options: profile.rdp_options.clone(),
+            vnc_options: profile.vnc_options.clone(),
+            ssh_options: profile.ssh_options.clone(),
+        };
+        match self.state.db.update_profile(&key, profile.id, &update) {
+            Ok(()) => {
+                self.set_status(&format!(
+                    "{}: сертификат сервера принят и сохранён в профиле",
+                    profile.host
+                ));
+                self.refresh_profiles();
+            }
+            Err(e) => self.set_status(&format!(
+                "{}: сертификат принят для этой сессии, но профиль не сохранён: {e}",
+                profile.host
+            )),
+        }
+    }
+
+    /// Закрывает открытую сессию с указанным заголовком, если она есть.
+    fn close_session_by_title(&self, title: &str) {
+        let Some(page) = self.existing_session(title) else {
+            return;
+        };
+        if let Some(index) = self.notebook.page_num(&page) {
+            self.notebook.remove_page(Some(index));
+        }
+        self.session_pages
+            .borrow_mut()
+            .retain(|(_, page_in_list)| *page_in_list != page);
+        self.terminal_splits
+            .borrow_mut()
+            .retain(|(session_title, _)| session_title != title);
+        self.untrack_tab(title);
+        self.update_welcome();
     }
 
     /// Запрашивает у пользователя недостающие учётные данные RDP.

@@ -23,8 +23,14 @@
 - **v1.12.0** (08.12.2026) закрывает шесть пунктов заказчика после 1.11.0:
   чёрный экран RDP и «TLS 0 к/с», полный экран по `Ctrl+Alt+Enter`, root SFTP
   в уже открытой сессии, панель F2–F10 и просмотр/правка файлов, буфер обмена,
-  примеры сниппетов и диагностика падений. Тег `v1.12.0` ставится на релизный
-  коммит, RPM собирает tag-пайплайн и прикрепляет к GitHub Release.
+  примеры сниппетов и диагностика падений. Тег и GitHub Release созданы, RPM
+  собраны, но quality gate упал на advisories `serde_json 1.0.151`; релиз
+  заменяется версией 1.12.1.
+- **v1.12.1** (11.12.2026) — замена 1.12.0: отдельное окно полного экрана RDP,
+  явное доверие TLS-сертификату по кнопке, системный CA bundle и зависимость
+  `ca-certificates`, переадресация домашней папки по умолчанию, актуальная
+  диагностика RDPDR и `serde_json 1.0.157`. Локальные fmt/clippy/тесты и
+  live-smoke xrdp пройдены; тег и GitHub Release ставятся после зелёного CI.
 
 ## Стек
 - Rust + gtk4-rs; рендер cairo ImageSurface, BgrA32 (совместим с cairo ARgb32 на LE).
@@ -36,9 +42,10 @@
   минимальный SFTP v3 клиент поверх exec-канала `sudo`/`su` + OpenSSH
   `sftp-server` (src/ui/sftp_root.rs). Терминал VTE (динамически) или TextView.
 - TLS: rustls. NLA/CredSSP: sspi (+ KDC по TCP/UDP/HTTP). Хранение: aes-gcm + argon2.
-- Офлайн-сборка: vendor.tar.zst + packaging/ci/unpack-vendor.sh. Новые
-  registry-зависимости не добавлялись: rdpdr/rdpsnd используют уже вендоренные
-  ironrdp-pdu/svc/core, поэтому vendor.tar.zst не пересобирался.
+- Офлайн-сборка: vendor.tar.zst + packaging/ci/unpack-vendor.sh. В 1.12.1
+  обновлён `serde_json` до 1.0.157 (зависимости `itoa`, `memchr`, `serde_core`,
+  `zmij`); архив vendor пересобран. Новые registry-зависимости для RDP не
+  добавлялись: rdpdr/rdpsnd используют уже вендоренные ironrdp-pdu/svc/core.
 
 ## Ключевые места кода
 - src/protocols/rdp.rs — соединение, ввод, кадры, CLIPRDR.
@@ -56,7 +63,11 @@
   (только домашний каталог) и виртуальный PostScript-принтер (spool в
   data_dir/prints); wire-level unit-тесты.
 - src/ui/rdp_viewer.rs — DrawingArea в Overlay; Motion/GestureClick/Scroll;
-  current_button() для правой кнопки и двойного клика; map_coordinates.
+  current_button() для правой кнопки и двойного клика; map_coordinates;
+  FullscreenView: Overlay переносится в отдельное окно и возвращается на
+  вкладку, ссылки на виджеты слабые, сильные окна — в thread-local реестре.
+- src/ui/main_window.rs — on_trust_certificate: кнопка доверия сохраняет
+  `ignore_certificate` в профиль, закрывает упавшую вкладку и переподключается.
 - src/rdp_screen.rs — ScaleMode (Fit/OneToOne/Stretch), geometry(), map_point().
 - src/protocols/ssh.rs — SshConnection: TCP → kex → auth (agent/ключ/пароль),
   known_hosts, бастион, keepalive.
@@ -217,6 +228,35 @@
   живые проверки RDP/xrdp, буфера обмена, полного экрана, root SFTP и
   копирования из терминала.
 
+## Журнал 11.12.2026
+- Выпуск 1.12.1 вместо красного 1.12.0:
+  - Полный экран RDP вынесен в отдельное `gtk4::Window`: Overlay с экраном
+    переносится туда и возвращается на вкладку. Главное окно Remotix,
+    вкладки и боковая панель не затрагиваются. `F11`/`Ctrl+Alt+Enter`
+    обрабатываются на Overlay; закрытие окна менеджером возвращает на вкладку.
+  - Слабые ссылки на root/overlay/area в обработчиках и thread-local реестр
+    сильных окон исключают циклы «виджет → окно → виджет»; при уничтожении
+    корня вкладки временное окно закрывается, RDP-поток останавливается.
+  - Ошибка TLS-сертификата показывает кнопку «Доверять серверу и
+    переподключиться». Решение сохраняется в профиле (id > 0), вкладка
+    закрывается и открывается заново; проверка не отключается автоматически.
+  - `load_system_roots()` читает RHEL/РЕД ОС bundle
+    `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` и
+    `/etc/pki/tls/certs/ca-bundle.crt`; в RPM добавлен `Requires:
+    ca-certificates`.
+  - `RdpOptions::redirect_drives` по умолчанию `true`; редактор нового
+    профиля показывает включённый переключатель, отключение доступно.
+    RDPDR логирует каталог, включение и ответ сервера на announce.
+  - `serde_json` обновлён 1.0.151 → 1.0.157, закрыты RUSTSEC-2026-0649,
+    -0650, -0659; vendor/ и vendor.tar.zst пересобраны.
+- Локальный quality gate: fmt, clippy `-D warnings`, 384 unit + 9 integration
+  тестов (7 ignored), live-smoke xrdp/Xvfb: TLS 1280×800, RDPDR `Remotix Home`,
+  отдельное окно `Remotix — удалённый рабочий стол` (в Xvfb без WM размер
+  200×200, полноэкранный размер проверяется оконным менеджером).
+- Ограничение: реальные РЕД ОС и Windows Server недоступны; xrdp в контейнере
+  стартует без sesman, поэтому проверены подключение и окна, но не удалённый
+  рабочий стол и не RDPDR со стороны Windows.
+
 ## Статус задач
 - [x] 1.9.1: убран TS_SECURITY_HEADER + строгий тест. CI зелёный, релиз опубликован.
 - [x] NLA pubKeyAuth (a0b2822cf): ключ берётся из сертификата сервера.
@@ -229,8 +269,12 @@
       автопереподключение; две панели; релиз и RPM. CI #140/#139 success.
 - [x] 1.11.0 (04.12.2026): все 9 пунктов заказчика; см. раздел ниже.
 - [x] После 1.11.0: push main, зелёный CI, тег v1.11.0, GitHub Release с RPM.
-- [ ] 1.12.0 (08.12.2026): шесть пунктов заказчика после 1.11.0; тег v1.12.0
-      и RPM после зелёного CI. Проверка — xrdp, боевая РЕД ОС недоступна.
+- [x] 1.12.0 (08.12.2026): шесть пунктов заказчика после 1.11.0; тег и RPM
+      опубликованы, но quality gate красный из-за advisories serde_json.
+- [ ] 1.12.1 (11.12.2026): полный экран в отдельном окне, явное доверие
+      сертификату, CA bundle и `ca-certificates`, RDPDR по умолчанию,
+      serde_json 1.0.157. Локальные проверки пройдены; после зелёного CI —
+      тег v1.12.1 и GitHub Release, затем удалить/пометить красный 1.12.0.
 - [ ] Живая проверка RDP на Windows Server: правая кнопка/двойной клик,
       доменный администратор, RDPDR-диск и печать. В среде агента Windows-хоста
       нет; протокол покрыт юнит-тестами.

@@ -198,9 +198,11 @@ impl ProfileEditor {
         ));
         let redirect_drives = Switch::new();
         redirect_drives.set_halign(gtk4::Align::Start);
-        redirect_drives.set_active(false);
+        redirect_drives.set_active(crate::models::profile::RdpOptions::default().redirect_drives);
         redirect_drives.set_tooltip_text(Some(
-            "Показать домашний каталог Linux в удалённом Проводнике Windows. \
+            "Показать домашний каталог РЕД ОС в «Проводнике» удалённого \
+             Windows как диск «Remotix Home». Включено по умолчанию; \
+             отключите, если удалённый сервер не должен видеть локальные файлы. \
              Требует поддержки RDPDR на сервере.",
         ));
         let redirect_printers = Switch::new();

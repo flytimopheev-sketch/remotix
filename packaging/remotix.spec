@@ -1,5 +1,5 @@
 Name:           remotix
-Version:        1.12.0
+Version:        1.12.1
 Release:        1%{?dist}
 Summary:        Клиент удалённого доступа (RDP/SSH) для РЕД ОС
 License:        MIT
@@ -26,6 +26,10 @@ BuildRequires:  sqlite-devel
 # для libssh2; rustls (ring) для RDP-канала — полностью офлайн.
 
 Requires:       gtk4
+# rustls проверяет TLS-сертификат RDP-сервера по системному CA bundle.
+# Без этого пакета на минимальной РЕД ОС подключение к Windows/ xrdp падает
+# ещё до проверки сертификата сервера.
+Requires:       ca-certificates
 # libssh2 собирается статически из vendor/libssh2-sys и входит в бинарник,
 # поэтому отдельный системный пакет libssh2 в рантайме не требуется.
 # VTE для GTK4 опционален: с ним SSH-терминал получает полную эмуляцию
@@ -67,6 +71,12 @@ install -Dm644 LICENSE %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
 %{_datadir}/metainfo/remotix.metainfo.xml
 
 %changelog
+* Fri Dec 11 2026 Remotix Team <flytimopheev@gmail.com> - 1.12.1
+- RDP: полный экран только для окна удалённой сессии, главное окно не затрагивается
+- RDP: явное доверие TLS-сертификату по кнопке с сохранением в профиле
+- RDP: переадресация домашней папки включена по умолчанию (отключается в профиле)
+- RPM: добавлена зависимость ca-certificates для проверки TLS-сертификата
+- Безопасность: serde_json 1.0.157 (RUSTSEC-2026-0649, -0650, -0659)
 * Tue Dec 08 2026 Remotix Team <flytimopheev@gmail.com> - 1.12.0
 - RDP: полный экран, Ctrl+Alt+Enter и запрос разрешения текущего монитора
 - RDP: Refresh Rect и автоперерисовка против чёрного экрана и «TLS 0 к/с»

@@ -69,6 +69,158 @@ enum ToRdp {
     ClipboardText(String),
 }
 
+/// Полноэкранное окно только для удалённого рабочего стола.
+///
+/// Нельзя переводить в полный экран главное окно Remotix: вместе с RDP
+/// исчезают вкладки, боковая панель и меню. Просмотрщик переносится в
+/// отдельное окно, а после выхода возвращается на свою вкладку. Вкладка
+/// при этом остаётся на месте — меняется только родитель Overlay.
+#[derive(Clone)]
+struct FullscreenView {
+    root: glib::WeakRef<GtkBox>,
+    overlay: glib::WeakRef<Overlay>,
+    area: glib::WeakRef<DrawingArea>,
+    window: Rc<RefCell<Option<glib::WeakRef<gtk4::Window>>>>,
+}
+
+thread_local! {
+    /// Сильные ссылки на временные полноэкранные окна. Держать их в
+    /// `FullscreenView` нельзя: обработчики кнопок/клавиш создали бы цикл
+    /// «виджет → окно → виджет», и вкладка не освобождалась бы после закрытия.
+    static FULLSCREEN_WINDOWS: RefCell<Vec<gtk4::Window>> = const { RefCell::new(Vec::new()) };
+}
+
+impl FullscreenView {
+    fn new(root: &GtkBox, overlay: &Overlay, area: &DrawingArea) -> Self {
+        let view = Self {
+            root: root.downgrade(),
+            overlay: overlay.downgrade(),
+            area: area.downgrade(),
+            window: Rc::new(RefCell::new(None)),
+        };
+
+        // Если вкладку закрыли в полноэкранном режиме, корень уничтожается,
+        // а Overlay живёт в отдельном окне. Закрываем и его, чтобы не
+        // оставить «сиротское» окно с остановленной RDP-сессией.
+        {
+            let window = view.window.clone();
+            root.connect_destroy(move |_| {
+                if let Some(weak) = window.borrow_mut().take() {
+                    if let Some(window) = weak.upgrade() {
+                        remove_fullscreen_window(&window);
+                        window.destroy();
+                    }
+                }
+            });
+        }
+
+        view
+    }
+
+    fn current_window(&self) -> Option<gtk4::Window> {
+        let mut slot = self.window.borrow_mut();
+        let window = slot.as_ref().and_then(|weak| weak.upgrade());
+        if window.is_none() {
+            *slot = None;
+        }
+        window
+    }
+
+    /// Переключает полноэкранное окно удалённой сессии.
+    fn toggle(&self) {
+        if self.current_window().is_some() {
+            self.leave();
+        } else {
+            self.enter();
+        }
+    }
+
+    fn enter(&self) {
+        if self.current_window().is_some() {
+            return;
+        }
+        let (Some(root), Some(overlay), Some(area)) = (
+            self.root.upgrade(),
+            self.overlay.upgrade(),
+            self.area.upgrade(),
+        ) else {
+            return;
+        };
+
+        let window = gtk4::Window::new();
+        window.set_title(Some("Remotix — удалённый рабочий стол"));
+        window.add_css_class("remotix-remote-window");
+        if let Some(parent) = root.root().and_then(|w| w.downcast::<gtk4::Window>().ok()) {
+            window.set_transient_for(Some(&parent));
+            window.set_application(parent.application().as_ref());
+        }
+        FULLSCREEN_WINDOWS.with(|windows| windows.borrow_mut().push(window.clone()));
+
+        // Закрытие окна (Alt+F4, менеджер окон) не должно уничтожать
+        // просмотрщик и RDP-сессию: сначала возвращаем экран на вкладку.
+        {
+            let view = self.clone();
+            window.connect_close_request(move |_| {
+                view.leave();
+                glib::Propagation::Stop
+            });
+        }
+
+        overlay.unparent();
+        window.set_child(Some(&overlay));
+        *self.window.borrow_mut() = Some(window.downgrade());
+        window.present();
+        window.fullscreen();
+
+        glib::idle_add_local_once(move || {
+            area.grab_focus();
+        });
+    }
+
+    fn leave(&self) {
+        let Some(window) = self.current_window() else {
+            return;
+        };
+        *self.window.borrow_mut() = None;
+        let (Some(root), Some(overlay), Some(area)) = (
+            self.root.upgrade(),
+            self.overlay.upgrade(),
+            self.area.upgrade(),
+        ) else {
+            remove_fullscreen_window(&window);
+            window.destroy();
+            return;
+        };
+
+        // Отцепляем Overlay до destroy(), иначе вместе с временным окном
+        // уничтожится DrawingArea и поток RDP остановится.
+        window.set_child(None::<&gtk4::Widget>);
+        if overlay.parent().is_none() {
+            root.append(&overlay);
+        }
+        if window.is_fullscreen() {
+            window.unfullscreen();
+        }
+        remove_fullscreen_window(&window);
+        window.destroy();
+
+        if let Some(main) = root.root().and_then(|w| w.downcast::<gtk4::Window>().ok()) {
+            main.present();
+        }
+
+        glib::idle_add_local_once(move || {
+            area.grab_focus();
+        });
+    }
+}
+
+/// Убирает окно из реестра, не давая ему пережить закрытие вкладки.
+fn remove_fullscreen_window(window: &gtk4::Window) {
+    FULLSCREEN_WINDOWS.with(|windows| {
+        windows.borrow_mut().retain(|candidate| candidate != window);
+    });
+}
+
 /// Вкладка с просмотрщиком удалённого рабочего стола.
 pub struct RdpViewer {
     root: GtkBox,
@@ -76,7 +228,11 @@ pub struct RdpViewer {
 
 impl RdpViewer {
     /// Создаёт просмотрщик и запускает подключение в фоновом потоке.
-    pub fn new(mut profile: Profile, on_state: Rc<dyn Fn(SessionState)>) -> Self {
+    pub fn new(
+        mut profile: Profile,
+        on_state: Rc<dyn Fn(SessionState)>,
+        on_trust_certificate: Rc<dyn Fn(Profile)>,
+    ) -> Self {
         let root = GtkBox::new(gtk4::Orientation::Vertical, 0);
 
         // Экран рисуется в DrawingArea: у него нулевой минимальный размер,
@@ -130,6 +286,41 @@ impl RdpViewer {
         hint.set_halign(gtk4::Align::Center);
         hint.set_valign(gtk4::Align::Center);
         hint.set_can_target(false);
+
+        // Ошибку самоподписанного сертификата нельзя исправлять молча:
+        // показываем отдельную кнопку. Пользователь сам решает доверять
+        // серверу, после чего профиль явно помечается `ignore_certificate`.
+        let cert_btn = Button::with_label("Доверять серверу и переподключиться");
+        cert_btn.add_css_class("suggested-action");
+        cert_btn.set_halign(gtk4::Align::Center);
+        cert_btn.set_visible(false);
+        cert_btn.set_tooltip_text(Some(
+            "Разрешить подключение к этому RDP-серверу без проверки TLS-сертификата. \
+             Настройка сохраняется в профиле; для доверенного сервера в доверенной сети.",
+        ));
+        let hint_box = GtkBox::new(gtk4::Orientation::Vertical, 10);
+        hint_box.set_halign(gtk4::Align::Center);
+        hint_box.set_valign(gtk4::Align::Center);
+        hint_box.append(&hint);
+        hint_box.append(&cert_btn);
+        let profile_for_trust = profile.clone();
+        {
+            let on_trust = on_trust_certificate.clone();
+            let profile_for_trust = profile_for_trust.clone();
+            let button = cert_btn.clone();
+            cert_btn.connect_clicked(move |_| {
+                button.set_sensitive(false);
+                let mut trusted = profile_for_trust.clone();
+                trusted.rdp_options.ignore_certificate = true;
+                crate::logging::rdp_info(
+                    "RDP: пользователь явно разрешил доверять TLS-сертификату сервера",
+                );
+                let on_trust = on_trust.clone();
+                // Не уничтожаем текущую вкладку из обработчика её же кнопки:
+                // даём GTK завершить сигнал и только затем переоткрываем сессию.
+                glib::idle_add_local_once(move || on_trust(trusted));
+            });
+        }
 
         let (tx_ui, rx_ui) = mpsc::channel::<ToUi>();
         let (tx_rdp, rx_rdp) = mpsc::channel::<ToRdp>();
@@ -248,13 +439,15 @@ impl RdpViewer {
         scale_btn.set_tooltip_text(Some("Масштаб экрана: вписать / 1:1 / растянуть"));
         {
             let mode = scale_mode.clone();
-            let area_sc = area.clone();
+            let area_sc = area.downgrade();
             let btn = scale_btn.clone();
             scale_btn.connect_clicked(move |_| {
                 let next = mode.get().next();
                 mode.set(next);
                 btn.set_label(next.label());
-                area_sc.queue_draw();
+                if let Some(area) = area_sc.upgrade() {
+                    area.queue_draw();
+                }
             });
         }
 
@@ -274,10 +467,6 @@ impl RdpViewer {
         fs_btn.set_tooltip_text(Some(
             "Полный экран: F11 или Ctrl+Alt+Enter. Повторное нажатие возвращает окно.",
         ));
-        {
-            let area_fs = area.clone();
-            fs_btn.connect_clicked(move |_| toggle_fullscreen(&area_fs));
-        }
 
         panel.append(&quality);
         panel.append(&scale_btn);
@@ -289,16 +478,24 @@ impl RdpViewer {
         let overlay = Overlay::new();
         overlay.set_child(Some(&area));
         overlay.add_overlay(&spinner);
-        overlay.add_overlay(&hint);
+        overlay.add_overlay(&hint_box);
         overlay.add_overlay(&panel);
         root.append(&overlay);
 
-        // F11 и Ctrl+Alt+Enter ловим на уровне корня вкладки: фокус может
-        // быть на кнопке панели, а не на DrawingArea. Повторные press-события
-        // при удержании клавиши не должны дёргать полноэкранный режим.
+        let fullscreen = FullscreenView::new(&root, &overlay, &area);
+        {
+            let fullscreen = fullscreen.clone();
+            fs_btn.connect_clicked(move |_| fullscreen.toggle());
+        }
+
+        // F11 и Ctrl+Alt+Enter ловим на Overlay: фокус может быть на кнопке
+        // панели, а не на DrawingArea. Overlay переносится в отдельное
+        // полноэкранное окно вместе с контроллером, поэтому комбинация
+        // работает и там, и на вкладке. Повторные press-события при
+        // удержании клавиши не должны дёргать полноэкранный режим.
         let fs_combo_down = Rc::new(Cell::new(false));
         {
-            let area_fs = area.clone();
+            let fullscreen = fullscreen.clone();
             let f11_down = Rc::new(Cell::new(false));
             let combo_down = fs_combo_down.clone();
             let controller = gtk4::EventControllerKey::new();
@@ -309,14 +506,14 @@ impl RdpViewer {
                 move |_, key, _, state| {
                     if key == gdk::Key::F11 {
                         if !f11_down.replace(true) {
-                            toggle_fullscreen(&area_fs);
+                            fullscreen.toggle();
                         }
                         glib::Propagation::Stop
                     } else if is_fullscreen_combo(key, state) {
                         // Первый Return запускает переключение, последующие
                         // (автоповтор удерживаемой клавиши) игнорируются.
                         if !combo_down.replace(true) {
-                            toggle_fullscreen(&area_fs);
+                            fullscreen.toggle();
                         }
                         glib::Propagation::Stop
                     } else {
@@ -339,20 +536,20 @@ impl RdpViewer {
                     });
                 }
             });
-            root.add_controller(controller);
+            overlay.add_controller(controller);
         }
 
         // Профиль «Полный экран» открывает окно без рамки сразу после
         // появления вкладки. Ждём map: до этого корневое окно ещё не готово
         // к переключению.
         if profile.rdp_options.fullscreen {
-            let area_fs = area.clone();
+            let fullscreen = fullscreen.clone();
             let once = Rc::new(Cell::new(false));
             area.connect_map(move |_| {
                 if !once.replace(true) {
                     glib::idle_add_local_once({
-                        let area_fs = area_fs.clone();
-                        move || toggle_fullscreen(&area_fs)
+                        let fullscreen = fullscreen.clone();
+                        move || fullscreen.toggle()
                     });
                 }
             });
@@ -604,6 +801,8 @@ impl RdpViewer {
             let frame = frame.clone();
             let spinner = spinner.clone();
             let hint = hint.clone();
+            let cert_btn = cert_btn.clone();
+            let cert_trusted = profile_for_trust.rdp_options.ignore_certificate;
             let remote_size = remote_size.clone();
             let on_state = on_state.clone();
             let quality = quality.clone();
@@ -701,6 +900,7 @@ impl RdpViewer {
                                     got_frame = false;
                                     no_frame_warned = false;
                                     spinner.set_spinning(false);
+                                    cert_btn.set_visible(false);
                                     quality.set_text("Ожидание данных…");
                                     // После подключения сразу отдаём фокус
                                     // экрану, чтобы клавиатура работала без
@@ -716,6 +916,9 @@ impl RdpViewer {
                                     spinner.set_visible(false);
                                     quality.set_text("—");
                                     connected_at = None;
+                                    let cert_problem =
+                                        !cert_trusted && looks_like_certificate_error(e);
+                                    cert_btn.set_visible(cert_problem);
                                     let prefix = if was_connected {
                                         "Сессия завершена с ошибкой"
                                     } else {
@@ -729,6 +932,7 @@ impl RdpViewer {
                                     spinner.set_visible(false);
                                     quality.set_text("—");
                                     connected_at = None;
+                                    cert_btn.set_visible(false);
                                     hint.set_text("Сессия завершена: сервер закрыл соединение.");
                                     hint.set_visible(true);
                                 }
@@ -815,7 +1019,10 @@ impl RdpViewer {
 
         {
             let tx = tx_rdp.clone();
-            let area_ref = area.clone();
+            // Слабые ссылки обязательны: контроллер принадлежит area, а его
+            // замыкание не должно владеть area — иначе цикл не даёт GTK
+            // уничтожить виджет и остановить RDP-поток при закрытии вкладки.
+            let area_ref = area.downgrade();
             let remote_size = remote_size.clone();
             let pressed = pressed.clone();
             let pointer = pointer.clone();
@@ -827,6 +1034,9 @@ impl RdpViewer {
                 if rw == 0 || rh == 0 {
                     return;
                 }
+                let Some(area_ref) = area_ref.upgrade() else {
+                    return;
+                };
                 let (rx, ry) = map_coordinates(&area_ref, x, y, rw, rh, mode.get());
                 // Движение с зажатой кнопкой — это drag: маска кнопок должна
                 // оставаться в событии, иначе сервер не тянет окно/выделение.
@@ -842,7 +1052,7 @@ impl RdpViewer {
 
         {
             let tx = tx_rdp.clone();
-            let area_ref = area.clone();
+            let area_ref = area.downgrade();
             let remote_size = remote_size.clone();
             let pressed = pressed.clone();
             let pointer = pointer.clone();
@@ -858,6 +1068,9 @@ impl RdpViewer {
                 // количество нажатий (n_press), а не номер кнопки. Номер
                 // кнопки нужно брать у самого жеста: иначе правая кнопка
                 // превращалась в левую, а второй клик двойного — в среднюю.
+                let Some(area_ref) = area_ref.upgrade() else {
+                    return;
+                };
                 area_ref.grab_focus();
                 pointer.set((x, y));
                 let Some(bit) = gdk_button_bit(gesture.current_button()) else {
@@ -885,6 +1098,9 @@ impl RdpViewer {
                 if rw == 0 || rh == 0 {
                     return;
                 }
+                let Some(area_release) = area_release.upgrade() else {
+                    return;
+                };
                 let (rx, ry) = map_coordinates(&area_release, x, y, rw, rh, mode_release.get());
                 // В событии отпускания кнопка должна остаться в маске, но без
                 // DOWN — именно так RDP понимает button-up.
@@ -902,7 +1118,7 @@ impl RdpViewer {
 
         {
             let tx = tx_rdp.clone();
-            let area_ref = area.clone();
+            let area_ref = area.downgrade();
             let remote_size = remote_size.clone();
             let pointer = pointer.clone();
             let mode = scale_mode.clone();
@@ -925,6 +1141,9 @@ impl RdpViewer {
                     return glib::Propagation::Proceed;
                 };
                 let (px, py) = pointer.get();
+                let Some(area_ref) = area_ref.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
                 let (rx, ry) = map_coordinates(&area_ref, px, py, rw, rh, mode.get());
                 let _ = tx.send(ToRdp::Wheel {
                     x: rx,
@@ -988,17 +1207,26 @@ fn is_fullscreen_combo(key: gdk::Key, state: gdk::ModifierType) -> bool {
         && !state.intersects(forbidden)
 }
 
-/// Переключает полноэкранный режим окна, в котором находится экран RDP.
-fn toggle_fullscreen(area: &DrawingArea) {
-    if let Some(root) = area.root() {
-        if let Ok(win) = root.downcast::<gtk4::Window>() {
-            if win.is_fullscreen() {
-                win.unfullscreen();
-            } else {
-                win.fullscreen();
-            }
-        }
-    }
+/// Признак того, что подключение не прошло именно проверку TLS-сертификата.
+///
+/// IronRDP и rustls формулируют ошибку по-разному в зависимости от версии;
+/// перечисляем известные варианты и нашу собственную подсказку. Ошибка не
+/// должна приводить к автоматическому отключению проверки — только к
+/// появлению явной кнопки доверия.
+fn looks_like_certificate_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    [
+        "invalid peer certificate",
+        "invalid certificate",
+        "unknownissuer",
+        "unknown issuer",
+        "ca used as end entity",
+        "certificateerror",
+        "tls-сертификат",
+        "сертификат rdp-сервера",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Читает текст из GDK-буфера и отправляет его в поток RDP.
@@ -1201,6 +1429,19 @@ mod tests {
     }
 
     #[test]
+    fn certificate_errors_are_recognized_without_auto_trust() {
+        assert!(looks_like_certificate_error(
+            "invalid peer certificate: UnknownIssuer"
+        ));
+        assert!(looks_like_certificate_error(
+            "Проверка TLS-сертификата RDP-сервера не пройдена"
+        ));
+        assert!(!looks_like_certificate_error(
+            "не удалось подключиться к 10.0.0.1:3389: timed out"
+        ));
+    }
+
+    #[test]
     fn black_first_frame_is_not_treated_as_picture() {
         // BGRA32: цветовые каналы нулевые, альфа 255 — это чёрный кадр.
         let black = [0u8, 0, 0, 255, 0, 0, 0, 255];
@@ -1252,6 +1493,12 @@ mod tests {
             last_connected_at: None,
         };
 
+        if std::env::var_os("REMOTIX_TEST_IGNORE_CERT").is_some() {
+            // Локальный xrdp использует самоподписанный сертификат; в live-
+            // тесте проверяем подключение/отрисовку, а не CA-инфраструктуру.
+            profile.rdp_options.ignore_certificate = true;
+        }
+
         if std::env::var_os("REMOTIX_TEST_FULLSCREEN").is_some() {
             // Профиль «Полный экран»: ширина/высота 0 означают «взять размер
             // монитора». Это проверяется вручную под Xvfb + xdotool.
@@ -1264,7 +1511,8 @@ mod tests {
         window.set_title(Some("remotix-live-rdp"));
         window.set_default_size(1000, 700);
         let on_state: Rc<dyn Fn(SessionState)> = Rc::new(|_| {});
-        let viewer = RdpViewer::new(profile, on_state);
+        let on_trust: Rc<dyn Fn(Profile)> = Rc::new(|_| {});
+        let viewer = RdpViewer::new(profile, on_state, on_trust);
         window.set_child(Some(&viewer.root));
         window.present();
 

@@ -48,7 +48,13 @@ pub struct RdpOptions {
     pub color_depth: u32,
     #[serde(default)]
     pub domain: String,
-    #[serde(default)]
+    /// Показывать домашний каталог пользователя РЕД ОС в удалённом
+    /// «Проводнике» Windows как диск `Remotix Home`.
+    ///
+    /// Включено по умолчанию: заказчику нужен доступ к локальным файлам
+    /// сразу после RDP-подключения. Отключите, если сервер не должен видеть
+    /// содержимое домашнего каталога.
+    #[serde(default = "default_true")]
     pub redirect_drives: bool,
     #[serde(default)]
     pub redirect_printers: bool,
@@ -90,7 +96,10 @@ impl Default for RdpOptions {
             fullscreen: false,
             color_depth: default_color_depth(),
             domain: String::new(),
-            redirect_drives: false,
+            // Клиенты заказчика ожидают увидеть домашнюю папку РЕД ОС в
+            // «Проводнике» Windows сразу после подключения. Это можно
+            // отключить в свойствах профиля, если доступ не нужен.
+            redirect_drives: true,
             redirect_printers: false,
             clipboard: true,
             clipboard_to_remote: true,

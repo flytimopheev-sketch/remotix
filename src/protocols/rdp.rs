@@ -585,7 +585,9 @@ fn load_system_roots() -> rustls::RootCertStore {
     }
     for path in [
         "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
         "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/certs/ca-bundle.crt",
         "/etc/ssl/ca-bundle.pem",
         "/etc/pki/tls/cacert.pem",
         "/etc/ssl/cert.pem",
@@ -1571,6 +1573,19 @@ impl RdpConnection {
                     if opts.redirect_printers {
                         rdpdr = rdpdr.with_printer(PRINTER_DEVICE_ID, PRINTER_NAME.to_string());
                     }
+                    crate::logging::rdp_info(&format!(
+                        "RDPDR: включён (диск «{DRIVE_NAME}»: {}, принтер: {})",
+                        if opts.redirect_drives {
+                            crate::config::home_dir().display().to_string()
+                        } else {
+                            "выключен".to_string()
+                        },
+                        if opts.redirect_printers {
+                            "включён"
+                        } else {
+                            "выключен"
+                        }
+                    ));
                     connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
                     connector.attach_static_channel(rdpdr);
                 }
