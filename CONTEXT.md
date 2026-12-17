@@ -10,8 +10,9 @@
 ## Проект
 - github.com/flytimopheev-sketch/remotix (MIT, ветка main).
 - Клиент удалённого доступа для РЕД ОС: SSH, RDP, SFTP, VNC. Rust + GTK4, офлайн.
-- Последний опубликованный релиз: **v1.11.0** (04.12.2026, коммит
-  `6338fc89`), RPM прикреплены к GitHub Release; CI — success.
+- Последний опубликованный релиз: **v1.12.1** (11.12.2026, коммит
+  `57af36cf`), RPM прикреплены к GitHub Release; CI — success. Отозванный
+  v1.12.0 помечен как pre-release. Готовится **v1.13.0** (17.12.2026).
 - В 1.10.0 вошли: `d4bbe314` (RDP-мышь/RC4-подсказка/автологин, SFTP-вход),
   `e8352519` (импорт `~/.ssh/config`: ProxyJump, keepalive, forwards; поля
   профиля), `3dbe28b3` (переадресация L/R/D + SOCKS5, автопереподключение,
@@ -30,44 +31,84 @@
   явное доверие TLS-сертификату по кнопке, системный CA bundle и зависимость
   `ca-certificates`, переадресация домашней папки по умолчанию, актуальная
   диагностика RDPDR и `serde_json 1.0.157`. Локальные fmt/clippy/тесты и
-  live-smoke xrdp пройдены; тег и GitHub Release ставятся после зелёного CI.
+  live-smoke xrdp пройдены; тег `v1.12.1` и GitHub Release опубликованы, CI
+  зелёный, RPM/SRPM прикреплены.
+- **v1.13.0** (17.12.2026) — ответ на `remotix.txt`: RDP EGFX (MS-RDPEGFX) как
+  в MyXterm, оптимизация задержек RDP до Windows-хостов и редизайн интерфейса
+  в духе MyXterm и Quasar (тема «Графит (тёмная)» по умолчанию). MSRV поднят
+  до Rust 1.94 из-за нового стека IronRDP EGFX; `vendor.tar.zst` пересобран.
+  Локальные fmt/clippy/тесты и визуальная проверка Xvfb пройдены; тег
+  `v1.13.0` и GitHub Release — после зелёного CI.
 
 ## Стек
-- Rust + gtk4-rs; рендер cairo ImageSurface, BgrA32 (совместим с cairo ARgb32 на LE).
-- RDP: вендоренный IronRDP в third_party/ (pdu, session, connector, graphics),
-  плюс rdpdr 0.7.0 и rdpsnd 0.9.0 для переадресации папки/принтера.
+- Rust 1.94+ + gtk4-rs (`v4_4`, совместимость с GTK 4.4/EL9 4.6); рендер cairo
+  ImageSurface, BgrA32 (совместим с cairo ARgb32 на LE).
+- RDP: вендоренный старый IronRDP в third_party/ (pdu, session, connector,
+  graphics), плюс rdpdr 0.7.0 и rdpsnd 0.9.0 для переадресации папки/принтера.
   ironrdp-core не вендорен (crates.io), реэкспортится через `pub use ironrdp_core::*`.
   **FreeRDP не используется** — только чистый Rust.
+- RDP EGFX: `ironrdp-egfx 0.5.1` (`default-features = false`) и алиасы
+  `ironrdp-dvc-new = { package = "ironrdp-dvc", version = "=0.10.1" }`,
+  `ironrdp-core-new = { package = "ironrdp-core", version = "=0.3.1" }`.
+  Новый стек сосуществует со старым через адаптер DVC в
+  `src/protocols/rdp/gfx.rs`; именно эти крейты требуют Rust 1.94.
 - SSH: libssh2 (crate `ssh2`); SFTP — подсистема SFTP; для root-режима —
   минимальный SFTP v3 клиент поверх exec-канала `sudo`/`su` + OpenSSH
   `sftp-server` (src/ui/sftp_root.rs). Терминал VTE (динамически) или TextView.
 - TLS: rustls. NLA/CredSSP: sspi (+ KDC по TCP/UDP/HTTP). Хранение: aes-gcm + argon2.
 - Офлайн-сборка: vendor.tar.zst + packaging/ci/unpack-vendor.sh. В 1.12.1
-  обновлён `serde_json` до 1.0.157 (зависимости `itoa`, `memchr`, `serde_core`,
-  `zmij`); архив vendor пересобран. Новые registry-зависимости для RDP не
-  добавлялись: rdpdr/rdpsnd используют уже вендоренные ironrdp-pdu/svc/core.
+  обновлён `serde_json` до 1.0.157; в 1.13.0 `vendor/` (386 крейтов) и
+  `vendor.tar.zst` пересобраны с `ironrdp-egfx 0.5.1`, `ironrdp-dvc 0.10.1`,
+  `ironrdp-core 0.3.1` и их транзитивными зависимостями.
 
 ## Ключевые места кода
-- src/protocols/rdp.rs — соединение, ввод, кадры, CLIPRDR.
+- src/protocols/rdp.rs — соединение, ввод, кадры, CLIPRDR, EGFX.
   - connect_with(credssp, tls, legacy); security_modes() — лестница попыток.
   - normalize_rdp_identity() — DOMAIN\user / UPN / отдельный домен.
   - tls_client_config()/load_system_roots() — проверка TLS по системным корням,
     явное отключение через RdpOptions::ignore_certificate.
   - RDPDR/RDPSND подключаются только при redirect_drives/redirect_printers.
+  - GfxSession: `DrdynvcClient::new().with_listener(gfx.listener())` до
+    подключения; `sync_image(image)` после разбора вывода помечает image_dirty;
+    ошибка подтверждения возможностей EGFX завершает сессию.
   - extract_tls_server_public_key() — DER RSAPublicKey для CredSSP pubKeyAuth.
   - send_key — fast-path. send_mouse/send_wheel — см. решения №1, 6, 7 ниже.
   - write_input_frame → secure_outgoing_frame → queue_input → flush_outgoing.
   - flush_outgoing пишет в нижележащий поток (Framed не реализует io::Write),
     WouldBlock — не ошибка, остаток уходит на следующем шаге.
+- src/protocols/rdp/gfx.rs — адаптер `ironrdp-egfx 0.5.1` (`GraphicsPipelineClient`,
+  DVC 0.10) к старому `DrdynvcClient` (DVC 0.8): EgfxListener/EgfxAdapter,
+  RawDvcMessage, capabilities V10.7–V10.2/V10/V8.1/V8 с AVC_DISABLED и
+  SMALL_CACHE (без THIN_CLIENT), AvcRefused, confirm_problem(), sync_image():
+  ResetGraphics → `DecodedImage::reset_preserving_pointer`, области →
+  `apply_rgba32(..., false)`, границы кадра проверяются, диагностика в rdp.log.
+- third_party/ironrdp-session/src/image.rs — публичные
+  `reset_preserving_pointer(width, height)` и `apply_rgba32(data, rect, ...)`,
+  блит с сохранением программного курсора, `require_bitmap_data_size` из
+  ironrdp-session 0.13.
+- third_party/ironrdp-connector/src/connection.rs — `create_gcc_blocks` всегда
+  выставляет `SUPPORT_DYN_VC_GFX_PROTOCOL`.
+- src/ui/theme.rs — общий BASE_STYLE + генератор тёмных палитр
+  (DARK_TEMPLATE/DARK_PALETTES: graphite/cosmic/ocean/carbon), светлая тема
+  наследует системные цвета; `DEFAULT_THEME = "graphite"`, старая тема `dark`
+  мигрирует на «Графит»; CSS совместим с GTK 4.4 (без `:focus-visible`).
 - src/protocols/rdp/rdpdr.rs — серверная часть RDPDR: диск Remotix Home
   (только домашний каталог) и виртуальный PostScript-принтер (spool в
   data_dir/prints); wire-level unit-тесты.
 - src/ui/rdp_viewer.rs — DrawingArea в Overlay; Motion/GestureClick/Scroll;
   current_button() для правой кнопки и двойного клика; map_coordinates;
+  worker шлёт копию кадра только при take_image_dirty() (без полного memcmp и
+  лишних копий), спит 1 мс только в простое без PDU/ввода; UI-таймер 4 мс
+  забирает пачку событий и склеивает последовательные Frame до последнего;
+  оверлей использует классы remotix-rdp-spinner/remotix-rdp-hint.
   FullscreenView: Overlay переносится в отдельное окно и возвращается на
   вкладку, ссылки на виджеты слабые, сильные окна — в thread-local реестре.
 - src/ui/main_window.rs — on_trust_certificate: кнопка доверия сохраняет
   `ignore_certificate` в профиль, закрывает упавшую вкладку и переподключается.
+  Редизайн: фирменная шапка (знак R, название, версия), пустой title-widget
+  против дубля заголовка, сайдбар с quick-connect, фильтром и счётчиком,
+  карточки профилей с цветной полосой и вложенностью на уровне карточки,
+  приветственная карточка, статусбар с подсказками справа.
 - src/rdp_screen.rs — ScaleMode (Fit/OneToOne/Stretch), geometry(), map_point().
 - src/protocols/ssh.rs — SshConnection: TCP → kex → auth (agent/ключ/пароль),
   known_hosts, бастион, keepalive.
@@ -91,7 +132,9 @@
   - secure_outgoing_frame: при security == None (TLS/NLA) — no-op.
   - ActiveStageOutput: ResponseFrame, GraphicsUpdate, PointerBitmap/Position/Hidden/Default,
     Terminate, DeactivateAll, MultitransportRequest, AutoDetect.
-- DecodedImage::move_pointer / update_pointer — **pub(crate)**, из приложения недоступны.
+- DecodedImage::move_pointer / update_pointer — **pub(crate)**, из приложения
+  напрямую недоступны; для EGFX добавлены публичные reset_preserving_pointer
+  и apply_rgba32.
 
 ## Принятые решения
 1. Мышь: полные 16-битные pointerFlags. В fast-path они лежат в ТЕЛЕ
@@ -175,6 +218,27 @@
     `(копия 2)`, …; удалённое сравнение без учёта регистра (Windows SFTP).
     Прогресс шлётся не чаще 10 раз/с + финальный кадр; передачи потоковые по
     64 КиБ.
+23. **RDP EGFX (1.13.0).** Как в MyXterm: объявляем DVC-канал
+    `Microsoft::Windows::RDS::Graphics` и `SUPPORT_DYN_VC_GFX_PROTOCOL`; новый
+    `ironrdp-egfx 0.5.1` декодирует RemoteFX/Planar/ClearCodec/RFX
+    Progressive/Alpha, старый `ironrdp-session 0.11` только принимает готовые
+    RGBA-области. Рекламируем V10.7/V10.6/V10.5/V10.4/V10.3/V10.2/V10/V8.1/V8
+    с AVC_DISABLED и SMALL_CACHE, без THIN_CLIENT; подтверждённый набор обязан
+    входить в предложенный, иначе сессия завершается ошибкой. AVC не
+    поддерживается: AvcRefused логирует нарушение, кадр не рисуется. При
+    отсутствии EGFX у сервера остаётся legacy bitmap-путь.
+24. **Задержки RDP (1.13.0).** Убраны полное `memcmp` каждого кадра и
+    дублирующие копии; worker копирует кадр только по `take_image_dirty()`,
+    спит 1 мс только в простое, UI опрашивает очередь каждые 4 мс и склеивает
+    подряд идущие `Frame` до последнего. Курсор по-прежнему обновляет кадр
+    сразу через image_dirty.
+25. **Оформление (1.13.0).** Тема по умолчанию — «Графит (тёмная)» (MyXterm:
+    графит + фиолетово-синий акцент), фирменный оранжевый знак и фокус из
+    Quasar; светлая тема использует базовый CSS и системные `@accent_bg_color`
+    / `@accent_fg_color`, тёмные палитры генерируются из DARK_TEMPLATE.
+    GTK 4.4: только `v4_4`-API и CSS без `:focus-visible` (4.6+); фокус
+    кнопок не рисуется на старте, поля и выпадающие списки подсвечиваются.
+    Старый id `dark` автоматически падает на `THEMES[0]` — «Графит».
 
 ## CI (.github/workflows/build-rpm.yml)
 - Триггеры: push main, теги v*, workflow_dispatch (input publish_release).
@@ -257,6 +321,38 @@
   стартует без sesman, поэтому проверены подключение и окна, но не удалённый
   рабочий стол и не RDPDR со стороны Windows.
 
+## Журнал 17.12.2026
+- Выпуск 1.13.0 по `remotix.txt` (RDP на РЕД ОС, лаги RDP к Windows, редизайн):
+  - EGFX: добавлен `src/protocols/rdp/gfx.rs`, зависимости `ironrdp-egfx 0.5.1`
+    и алиасы `ironrdp-dvc-new 0.10.1`, `ironrdp-core-new 0.3.1`; старый и новый
+    стеки IronRDP сосуществуют, DVC-адаптер превращает новые сообщения в
+    RawDvcMessage. Рекламируются возможности V10.7–V10.2/V10/V8.1/V8 с
+    AVC_DISABLED/SMALL_CACHE, проверяется подтверждённый набор; AVC не
+    декодируется и логируется. `create_gcc_blocks` всегда выставляет
+    `SUPPORT_DYN_VC_GFX_PROTOCOL`.
+  - `DecodedImage`: публичные сброс с сохранением указателя и RGBA32-блит,
+    проверка `require_bitmap_data_size` из ironrdp-session 0.13.
+  - Задержки: убраны полный memcmp и лишние копии кадра; worker отправляет
+    кадр только по `take_image_dirty()`, спит 1 мс только в простое; UI
+    опрашивает очередь каждые 4 мс и склеивает подряд идущие кадры.
+  - UI: theme.rs переписан (BASE_STYLE + DARK_TEMPLATE/DARK_PALETTES:
+    graphite/cosmic/ocean/carbon), по умолчанию «Графит (тёмная)»; обновлены
+    main_window.rs (шапка, сайдбар, карточки, счётчики, приветствие, статусбар),
+    редактор профиля/переключатели, оверлеи RDP. Старый id `dark` мигрирует на
+    «Графит». Визуальная проверка в Xvfb (тёмная/светлая темы, профили,
+    выбранная строка, меню, редактор профиля) — без CSS-предупреждений;
+    убраны дубль заголовка в шапке и фокусное кольцо кнопки на старте.
+  - MSRV поднят 1.88 → 1.94 (требование нового стека EGFX), Cargo.toml/lock,
+    spec, metainfo, README, CHANGELOG, user-guide и make-rpm-sources.sh
+    обновлены; vendor/ (386 крейтов) и vendor.tar.zst пересобраны.
+- Локальный quality gate: `cargo fmt --check`, `cargo clippy --locked
+  --all-targets -- -D warnings`, `cargo test --locked` (383 unit + 9
+  integration, 7 ignored), `cargo deny check` (advisories/bans/licenses/sources
+  ok; офлайн-предупреждения index-failure — см. ниже).
+- Live-smoke xrdp/Xvfb после изменений: подключение TLS 1024×768 прошло,
+  RDPDR/CLIPRDR инициализированы, затем сервер закрыл сессию (в контейнере
+  нет рабочего sesman, как и в 1.12.1) — legacy fallback без EGFX не сломан.
+
 ## Статус задач
 - [x] 1.9.1: убран TS_SECURITY_HEADER + строгий тест. CI зелёный, релиз опубликован.
 - [x] NLA pubKeyAuth (a0b2822cf): ключ берётся из сертификата сервера.
@@ -271,13 +367,19 @@
 - [x] После 1.11.0: push main, зелёный CI, тег v1.11.0, GitHub Release с RPM.
 - [x] 1.12.0 (08.12.2026): шесть пунктов заказчика после 1.11.0; тег и RPM
       опубликованы, но quality gate красный из-за advisories serde_json.
-- [ ] 1.12.1 (11.12.2026): полный экран в отдельном окне, явное доверие
+- [x] 1.12.1 (11.12.2026): полный экран в отдельном окне, явное доверие
       сертификату, CA bundle и `ca-certificates`, RDPDR по умолчанию,
-      serde_json 1.0.157. Локальные проверки пройдены; после зелёного CI —
-      тег v1.12.1 и GitHub Release, затем удалить/пометить красный 1.12.0.
-- [ ] Живая проверка RDP на Windows Server: правая кнопка/двойной клик,
-      доменный администратор, RDPDR-диск и печать. В среде агента Windows-хоста
-      нет; протокол покрыт юнит-тестами.
+      serde_json 1.0.157. Локальные проверки и CI пройдены; тег v1.12.1 и
+      GitHub Release опубликованы, красный 1.12.0 помечен pre-release.
+- [x] 1.13.0 (17.12.2026): RDP EGFX (как в MyXterm), оптимизация задержек RDP
+      (dirty-only кадры, 4 мс UI, объединение кадров), редизайн в духе MyXterm
+      и Quasar («Графит (тёмная)» по умолчанию), MSRV 1.94, vendor.tar.zst.
+      Локальные fmt/clippy/тесты и визуальный QA пройдены; тег v1.13.0 и
+      GitHub Release — после зелёного CI.
+- [ ] Живая проверка RDP на Windows Server: EGFX-поток, лаги, правая
+      кнопка/двойной клик, доменный администратор, RDPDR-диск и печать.
+      В среде агента Windows-хоста и РЕД ОС нет; протокол покрыт
+      юнит-тестами и legacy xrdp smoke.
 - [ ] Аппаратный курсор GTK (PointerBitmap через gdk::Cursor) — будущее
       улучшение; сейчас программный курсор обновляется в момент ввода.
 - [ ] 10.252.1.66:3389 — ECONNREFUSED: проблема хоста (xrdp не слушает/firewall).
@@ -357,6 +459,24 @@
   фактическая сборка проверена на Rust 1.99.1 (EL9 CI использует свой rustc).
 - FreeRDP по-прежнему не используется; RDP остаётся на IronRDP.
 
+## Ограничения 1.13.0
+- Реальные хост РЕД ОС и Windows Server в среде агента отсутствуют. EGFX
+  проверен сборкой и юнит-тестами (наборы возможностей, подтверждение,
+  RawDvcMessage, apply_rgba32/blit с курсором); поведение с настоящим
+  Windows-сервером, включая декодирование RemoteFX/ClearCodec/RFX Progressive
+  и реальную плавность, требует проверки на стенде. Legacy xrdp по-прежнему
+  покрывает fallback-путь без EGFX.
+- AVC/H.264 не поддерживается: все наборы возможностей рекламируются с
+  AVC_DISABLED, AvcRefused логирует нарушение и не рисует кадр.
+- MSRV 1.94 из-за `ironrdp-egfx 0.5.1`/`ironrdp-dvc 0.10.1`/`ironrdp-core
+  0.3.1`; проверено на rustc 1.99.1 (Docker/EL9 chroot через rustup stable).
+  Для сборки из исходников на РЕД ОС нужен Rust 1.94+, готовый RPM из CI
+  собирается в EL9 и Rust на целевой машине не требует.
+- GTK 4.4: API ограничены фичей `gtk4/v4_4`, в CSS нет `:focus-visible` и
+  других селекторов 4.6+; визуальная проверка выполнялась в контейнере
+  (GTK 4.12), EL9 CI собирает на GTK 4.6. Проверки на реальном GTK 4.4 не
+  было.
+
 ## Ограничения среды агента
 
 ### Текущая среда (04.12.2026)
@@ -403,5 +523,5 @@
   окна), REMOTIX_MASTER_PASSWORD=test, xwd -id <окно> + scripts/xwd2png.py
   (XWD = 25 полей, bpp 24/32, пиксели после header_size + ncolors*12).
   Значки Adwaita не грузятся (нет pixbuf-SVG) — это артефакт песочницы.
-- vendor/ (372 крейта) распаковывается packaging/ci/unpack-vendor.sh; сборка
+- vendor/ (386 крейтов) распаковывается packaging/ci/unpack-vendor.sh; сборка
   офлайн через .cargo/config.toml. Диск: target/ ~5 ГБ — следить за местом.

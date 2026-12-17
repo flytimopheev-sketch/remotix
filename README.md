@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-%D0%A0%D0%95%D0%94%20%D0%9E%D0%A1%207%20%7C%208-crimson?style=flat-square)](#-установка)
 [![CI](https://github.com/flytimopheev-sketch/remotix/actions/workflows/build-rpm.yml/badge.svg?branch=main)](https://github.com/flytimopheev-sketch/remotix/actions/workflows/build-rpm.yml)
-[![Release](https://img.shields.io/badge/release-1.12.1-blue?style=flat-square)](https://github.com/flytimopheev-sketch/remotix/releases)
+[![Release](https://img.shields.io/badge/release-1.13.0-blue?style=flat-square)](https://github.com/flytimopheev-sketch/remotix/releases)
 
 Единый интерфейс для подключения к удалённым рабочим столам и серверам.
 Написан на Rust + GTK4, работает **полностью офлайн**: без облака, без телеметрии,
@@ -51,6 +51,7 @@ Remotix — это «одно окно» для всех удалённых по
 | Генератор паролей в редакторе профиля (`OsRng`, 20 символов) | ✅ готово |
 | Палитры терминала: тёмная, светлая, Solarized, Dracula, Nord, Gruvbox | ✅ готово |
 | **RDP: просмотрщик удалённого рабочего стола (IronRDP, NLA/CredSSP)** | ✅ готово |
+| RDP: графический конвейер EGFX (RemoteFX, Planar, ClearCodec, RFX Progressive) | ✅ готово |
 | RDP: отдельное полноэкранное окно (`F11`, `Ctrl+Alt+Enter`) | ✅ готово |
 | RDP: проверка TLS-сертификата и явное доверие серверу по кнопке | ✅ готово |
 | RDP: переадресация домашней папки (RDPDR, включена по умолчанию) и PostScript-принтера | ✅ готово |
@@ -63,7 +64,7 @@ Remotix — это «одно окно» для всех удалённых по
 | Блокировка интерфейса по `Ctrl+L` | ✅ готово |
 | Двухступенчатый вход SSH (admin → `su -` → root) | ✅ готово |
 | **Параметры**: темы, терминал, RDP, смена мастер-пароля, импорт/экспорт | ✅ готово |
-| **Пять тем оформления**: светлая, тёмная, Cosmic, Океан, Уголь | ✅ готово |
+| **Пять тем оформления**: «Графит (тёмная)» по умолчанию, светлая, Cosmic, Океан, Уголь | ✅ готово |
 | Закрываемые вкладки сессий | ✅ готово |
 | Восстановление открытых вкладок при запуске (SSH/SFTP/RDP) | ✅ готово |
 | VNC | 🚧 в разработке |
@@ -83,8 +84,8 @@ Remotix — это «одно окно» для всех удалённых по
 | --- | --- |
 | ![Параметры](docs/screenshot-settings.png) | ![Тема Cosmic](docs/screenshot-cosmic.png) |
 
-Темы: светлая, тёмная и собственные палитры **Cosmic**, **Океан** и **Уголь** —
-переключаются в разделе «Оформление».
+Темы: **«Графит (тёмная)»** (по умолчанию), светлая и собственные палитры
+**Cosmic**, **Океан** и **Уголь** — переключаются в разделе «Оформление».
 
 ![Файловый менеджер SFTP](docs/screenshot-sftp.png)
 
@@ -118,7 +119,7 @@ Remotix — это «одно окно» для всех удалённых по
 ### Готовый RPM-пакет
 
 ```bash
-sudo dnf install ./remotix-1.12.1-1.x86_64.rpm
+sudo dnf install ./remotix-1.13.0-1.x86_64.rpm
 ```
 
 После установки Remotix появляется в меню приложений («Сеть → Remotix»),
@@ -147,7 +148,7 @@ sudo dnf install ./remotix-1.12.1-1.x86_64.rpm
 
 <p align="center">
   <a href="https://github.com/flytimopheev-sketch/remotix/releases">
-    <img src="https://img.shields.io/badge/releases-1.12.1-blue?style=flat-square" alt="Releases">
+    <img src="https://img.shields.io/badge/releases-1.13.0-blue?style=flat-square" alt="Releases">
   </a>
 </p>
 
@@ -159,10 +160,13 @@ sudo dnf install ./remotix-1.12.1-1.x86_64.rpm
 
 | Компонент | Версия |
 | --- | --- |
-| Rust | stable (edition 2021) |
-| GTK4 | 4.6+ |
+| Rust | stable, 1.94+ (edition 2021) |
+| GTK4 | 4.4+ (RPM собирается в EL9 с GTK 4.6) |
 | OpenSSL | 1.1 / 3.x |
 | pkg-config, gcc | любые |
+
+Минимальная версия Rust — 1.94: её требует новый стек IronRDP EGFX
+(`ironrdp-egfx 0.5.1`, `ironrdp-dvc 0.10.1`, `ironrdp-core 0.3.1`).
 
 `libssh2` не нужен в системе: его исходники входят в `vendor/` и собираются
 статически вместе с бинарником.
@@ -389,7 +393,7 @@ SSH-сеанса одного профиля (удобно держать `tail 
 
 | Раздел | Что настраивается |
 | --- | --- |
-| **Оформление** | Тема: светлая, тёмная, Cosmic, Океан, Уголь |
+| **Оформление** | Тема: «Графит (тёмная)» (по умолчанию), светлая, Cosmic, Океан, Уголь |
 | **Терминал** | Шрифт, размер, мигание курсора, цветовая схема |
 | **RDP** | Разрешение экрана, NLA (CredSSP), буфер обмена, глубина цвета, `Ctrl+Alt+Del`; RC4 — только по явному разрешению в профиле |
 | **Безопасность** | Смена мастер-пароля (все сохранённые пароли перешифровываются) |
@@ -402,7 +406,11 @@ SSH-сеанса одного профиля (удобно держать `tail 
 локальная стрелка над экраном скрыта, поэтому дубликатов не возникает.
 Поддерживается аутентификация NLA (CredSSP) — как на современных серверах
 Windows 10/11 и RDS; если сервер NLA не поддерживает, Remotix повторяет
-подключение по TLS. Standard RDP Security (RC4) по умолчанию отключён и
+подключение по TLS. Современные Windows-серверы используют графический
+конвейер EGFX (MS-RDPEGFX): Remotix объявляет канал
+`Microsoft::Windows::RDS::Graphics` и принимает RemoteFX, Planar, ClearCodec,
+RFX Progressive и Alpha; если сервер EGFX не поддерживает, остаётся обычный
+растровый путь. Standard RDP Security (RC4) по умолчанию отключён и
 включается только явно в свойствах профиля. Кнопка `Ctrl+Alt+Del` в панели
 просмотрщика отправляет соответствующую последовательность в удалённую сессию.
 Подробности — в [руководстве пользователя](docs/user-guide.md).

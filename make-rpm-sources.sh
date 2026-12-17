@@ -4,7 +4,7 @@
 # Требуются: rpm-build, cargo, rust. Зависимости сборки ставятся автоматически.
 set -euo pipefail
 
-VERSION=1.9.0
+VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 PROJ_DIR="${1:-$(pwd)}"
 cd "$PROJ_DIR"
 

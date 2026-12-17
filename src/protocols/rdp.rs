@@ -1,4 +1,5 @@
 mod cliprdr;
+mod gfx;
 mod rdpdr;
 
 use std::collections::VecDeque;
@@ -12,6 +13,8 @@ use secrecy::ExposeSecret;
 use crate::models::Profile;
 use crate::protocols::Connection;
 use cliprdr::{ClipboardEvent, CliprdrClient};
+use gfx::GfxSession;
+use ironrdp_dvc::DrdynvcClient;
 use ironrdp_rdpdr::Rdpdr;
 use ironrdp_rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp_svc::{SvcMessage, SvcProcessorMessages};
@@ -652,6 +655,9 @@ pub struct RdpConnection {
     framed: Option<RdpFramed>,
     /// Активная стадия: обработка рамок, быстрый путь (fast-path), каналы.
     stage: Option<RdpStage>,
+    /// Графический конвейер EGFX (MS-RDPEGFX): клиент в динамическом канале
+    /// и его компоновщик. `None` до успешного подключения.
+    gfx: Option<GfxSession>,
     /// Декодированное изображение рабочего стола для отрисовки.
     image: Option<RdpImage>,
     /// Сколько подряд кадров не удалось декодировать. Единичный битый
@@ -691,6 +697,7 @@ impl RdpConnection {
             connected: false,
             framed: None,
             stage: None,
+            gfx: None,
             image: None,
             decode_errors: 0,
             outgoing: Vec::new(),
@@ -757,6 +764,7 @@ impl RdpConnection {
             framed,
             stage,
             image,
+            gfx,
             decode_errors,
             frame_errors,
             latency_ms,
@@ -771,6 +779,7 @@ impl RdpConnection {
             framed,
             stage,
             image,
+            gfx,
             decode_errors,
             frame_errors,
             latency_ms,
@@ -783,6 +792,7 @@ impl RdpConnection {
             framed.as_mut(),
             stage.as_mut(),
             image.as_mut(),
+            gfx.as_ref(),
             decode_errors,
             frame_errors,
             latency_ms,
@@ -792,8 +802,8 @@ impl RdpConnection {
             close_reason,
             image_dirty,
         ) {
-            (Some(f), Some(s), Some(i), de, fe, lat, br, ce, isa, cr, id) => {
-                (f, s, i, de, fe, lat, br, ce, isa, cr, id)
+            (Some(f), Some(s), Some(i), g, de, fe, lat, br, ce, isa, cr, id) => {
+                (f, s, i, g, de, fe, lat, br, ce, isa, cr, id)
             }
             _ => return Err("RDP-сессия не инициализирована (нет framed/stage/image)".to_string()),
         };
@@ -888,6 +898,16 @@ impl RdpConnection {
                 // выбран программный (pointer_software_rendering), библиотека
                 // рисует его сама и отдаёт GraphicsUpdate.
                 _ => {}
+            }
+        }
+
+        // EGFX-канал разбирается внутри stage.process (через DrdynvcClient),
+        // а готовые области компоновщика забираем здесь и накладываем в кадр.
+        if let Some(gfx) = gfx.as_ref() {
+            match gfx.sync_image(image) {
+                Ok(true) => *image_dirty = true,
+                Ok(false) => {}
+                Err(error) => return Err(error),
             }
         }
 
@@ -1468,6 +1488,11 @@ impl RdpConnection {
     fn connect_with(&mut self, credssp: bool, tls: bool, legacy: bool) -> Result<(), String> {
         let opts = &self.profile.rdp_options;
 
+        // Каждая попытка подключения получает свежий графический конвейер:
+        // слушатель EGFX привязывается к DrdynvcClient этого коннектора.
+        self.gfx = None;
+        let gfx = GfxSession::new();
+
         // 1. TCP-подключение к RDP-серверу. connect_timeout не даёт окну
         //    висеть на системном тайм-ауте, если хост выключен или молчит.
         let addr = format!("{}:{}", self.profile.host, self.profile.port);
@@ -1558,6 +1583,11 @@ impl RdpConnection {
         if self.clipboard.enabled {
             connector.attach_static_channel(CliprdrClient::new(self.clipboard));
         }
+        // DRDYNVC + EGFX: динамический канал графики. Windows-серверы
+        // используют его для современного кодирования рабочего стола
+        // (RemoteFX Progressive, Planar, ClearCodec), что заметно снижает
+        // задержку по сравнению с legacy-bitmap-обновлениями.
+        connector.attach_static_channel(DrdynvcClient::new().with_listener(gfx.listener()));
         // RDPDR (диски/принтеры) Windows активирует только вместе с RDPSND.
         // Бэкенд создаётся, даже если включено только одно перенаправление:
         // канал один, а состав устройств задаётся ниже.
@@ -1689,9 +1719,11 @@ impl RdpConnection {
             desktop.height
         ));
 
-        // 11. Сохраняем живой TLS-стрим и строим активную стадию (просмотр):
-        //     рамки сервера будут декодироваться в изображение методом run().
+        // 11. Сохраняем живой TLS-стрим, графический конвейер и строим
+        //     активную стадию (просмотр): рамки сервера будут декодироваться
+        //     в изображение методом run().
         self.framed = Some(framed);
+        self.gfx = Some(gfx);
         self.setup_active_stage(connection_result);
         self.connected = true;
         Ok(())

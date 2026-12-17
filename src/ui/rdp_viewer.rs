@@ -267,6 +267,7 @@ impl RdpViewer {
         let frame: Rc<RefCell<Option<cairo::ImageSurface>>> = Rc::new(RefCell::new(None));
 
         let spinner = Spinner::new();
+        spinner.add_css_class("remotix-rdp-spinner");
         spinner.set_spinning(true);
         // Дочерние виджеты GtkOverlay по умолчанию растягиваются на всю
         // площадь и перехватывают указатель. Спиннер и подсказка — только
@@ -277,7 +278,7 @@ impl RdpViewer {
         spinner.set_can_target(false);
 
         let hint = Label::new(Some("Подключение к удалённому рабочему столу…"));
-        hint.add_css_class("remotix-empty");
+        hint.add_css_class("remotix-rdp-hint");
         // Текст ошибки бывает длинным: переносим его по словам, чтобы он не
         // растягивал окно приложения.
         hint.set_wrap(true);
@@ -631,7 +632,6 @@ impl RdpViewer {
                     let mut last_frame_at = Instant::now();
                     let mut refresh_count = 0u32;
 
-                    let mut last: Vec<u8> = Vec::new();
                     let mut frames_since: u32 = 0;
                     let mut bytes_mark: u64 = 0;
                     let mut errors_mark: u32 = 0;
@@ -643,35 +643,45 @@ impl RdpViewer {
 
                         // Ввод от пользователя. Disconnected означает, что
                         // вкладку закрыли: поток RDP больше не нужен.
+                        let mut handled_input = false;
                         loop {
                             match rx_rdp.try_recv() {
-                                Ok(ToRdp::Key { key, pressed }) => conn.send_key(key, pressed),
-                                Ok(ToRdp::Mouse {
-                                    x,
-                                    y,
-                                    buttons,
-                                    event,
-                                }) => conn.send_mouse(x, y, buttons, event),
-                                Ok(ToRdp::Wheel { x, y, delta }) => conn.send_wheel(x, y, delta),
-                                Ok(ToRdp::CtrlAltDel) => conn.send_ctrl_alt_del(),
-                                Ok(ToRdp::Refresh) => {
-                                    if let Err(e) = conn.request_full_refresh() {
-                                        crate::logging::rdp_warn(&format!(
-                                            "RDP: не удалось запросить перерисовку: {e}"
-                                        ));
-                                    } else {
-                                        last_frame_at = Instant::now();
-                                        refresh_count = 0;
+                                Ok(event) => {
+                                    handled_input = true;
+                                    match event {
+                                        ToRdp::Key { key, pressed } => conn.send_key(key, pressed),
+                                        ToRdp::Mouse {
+                                            x,
+                                            y,
+                                            buttons,
+                                            event,
+                                        } => conn.send_mouse(x, y, buttons, event),
+                                        ToRdp::Wheel { x, y, delta } => {
+                                            conn.send_wheel(x, y, delta)
+                                        }
+                                        ToRdp::CtrlAltDel => conn.send_ctrl_alt_del(),
+                                        ToRdp::Refresh => {
+                                            if let Err(e) = conn.request_full_refresh() {
+                                                crate::logging::rdp_warn(&format!(
+                                                    "RDP: не удалось запросить перерисовку: {e}"
+                                                ));
+                                            } else {
+                                                last_frame_at = Instant::now();
+                                                refresh_count = 0;
+                                            }
+                                        }
+                                        ToRdp::ClipboardText(text) => conn.set_clipboard(&text),
                                     }
                                 }
-                                Ok(ToRdp::ClipboardText(text)) => conn.set_clipboard(&text),
                                 Err(mpsc::TryRecvError::Empty) => break,
                                 Err(mpsc::TryRecvError::Disconnected) => return,
                             }
                         }
 
+                        let processed_pdu: bool;
                         match conn.run() {
                             Ok(active) => {
+                                processed_pdu = active;
                                 if !active {
                                     if let Some(reason) = conn.close_reason() {
                                         crate::logging::rdp_info(&format!(
@@ -681,23 +691,22 @@ impl RdpViewer {
                                         return;
                                     }
                                 }
-                                // Кадр забираем не только после серверной рамки
-                                // (active): ввод мыши рисует курсор прямо в буфер
-                                // (image_dirty) — на простаивающем рабочем столе
-                                // сервер молчит, а курсор двигаться обязан.
-                                if active || conn.take_image_dirty() {
+                                // Отправляем кадр только когда пиксели реально
+                                // изменились: GraphicsUpdate серверной рамки, EGFX
+                                // или перерисовка курсора при вводе мыши. Полное
+                                // сравнение буфера и лишние копии убраны — именно
+                                // они добавляли задержку на каждом кадре.
+                                if conn.take_image_dirty() {
                                     if let Some((w, h)) = conn.image_size() {
                                         let pixels = conn.image_pixels();
-                                        if !pixels.is_empty() && pixels != last.as_slice() {
-                                            last.clear();
-                                            last.extend_from_slice(pixels);
+                                        if !pixels.is_empty() {
                                             frames_since = frames_since.saturating_add(1);
                                             last_frame_at = Instant::now();
                                             refresh_count = 0;
                                             let _ = tx_ui.send(ToUi::Frame {
                                                 width: u32::from(w),
                                                 height: u32::from(h),
-                                                pixels: last.clone(),
+                                                pixels: pixels.to_vec(),
                                             });
                                         }
                                     }
@@ -781,7 +790,13 @@ impl RdpViewer {
                             errors_mark = q.decode_errors;
                         }
 
-                        std::thread::sleep(Duration::from_millis(12));
+                        // Пока сервер и пользователь молчат — короткий сон,
+                        // чтобы не жечь процессор. При активном потоке PDU или
+                        // вводе цикл крутится без задержки и разбирает очередь
+                        // кадров максимально быстро.
+                        if !processed_pdu && !handled_input {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
                     }
                 }));
                 if outcome.is_err() {
@@ -814,17 +829,42 @@ impl RdpViewer {
             let mut connected_at: Option<Instant> = None;
             let mut got_frame = false;
             let mut no_frame_warned = false;
-            glib::timeout_add_local(Duration::from_millis(25), move || {
+            // 4 мс: заметно меньше прежних 25 мс, но всё ещё незаметно для
+            // процессора. Кадры забираются пачкой, поэтому несколько
+            // накопившихся кадров не создают несколько ImageSurface.
+            glib::timeout_add_local(Duration::from_millis(4), move || {
                 if cancelled.load(Ordering::Relaxed) || area.upgrade().is_none() {
                     return glib::ControlFlow::Break;
                 }
-                loop {
-                    match rx_ui.try_recv() {
-                        Ok(ToUi::Frame {
+
+                let mut events = Vec::new();
+                while let Ok(event) = rx_ui.try_recv() {
+                    events.push(event);
+                }
+
+                let mut iter = events.into_iter().peekable();
+                while let Some(event) = iter.next() {
+                    match event {
+                        ToUi::Frame {
                             width,
                             height,
                             pixels,
-                        }) => {
+                        } => {
+                            let (mut width, mut height, mut pixels) = (width, height, pixels);
+                            // Несколько кадров подряд в одной порции: рисуем
+                            // только самый свежий, остальные сразу освобождаем.
+                            while matches!(iter.peek(), Some(ToUi::Frame { .. })) {
+                                if let Some(ToUi::Frame {
+                                    width: next_width,
+                                    height: next_height,
+                                    pixels: next_pixels,
+                                }) = iter.next()
+                                {
+                                    width = next_width;
+                                    height = next_height;
+                                    pixels = next_pixels;
+                                }
+                            }
                             remote_size.set((width, height));
                             // Первый кадр может быть полностью чёрным: сервер
                             // присылает его до готовности рабочего стола. Такой
@@ -864,7 +904,7 @@ impl RdpViewer {
                                 }
                             }
                         }
-                        Ok(ToUi::ClipboardText(text)) => {
+                        ToUi::ClipboardText(text) => {
                             if !clipboard_cfg.from_remote {
                                 continue;
                             }
@@ -876,11 +916,11 @@ impl RdpViewer {
                                 clipboard.set_text(&text);
                             }
                         }
-                        Ok(ToUi::Quality {
+                        ToUi::Quality {
                             summary,
                             tooltip,
                             class,
-                        }) => {
+                        } => {
                             quality.set_text(&summary);
                             quality.set_tooltip_text(Some(&tooltip));
                             for old in [
@@ -892,7 +932,7 @@ impl RdpViewer {
                             }
                             quality.add_css_class(class);
                         }
-                        Ok(ToUi::State(state)) => {
+                        ToUi::State(state) => {
                             match &state {
                                 SessionState::Connected => {
                                     was_connected = true;
@@ -940,31 +980,30 @@ impl RdpViewer {
                             }
                             on_state(state);
                         }
-                        Err(_) => {
-                            // Подключение установлено, но сервер так и не
-                            // прислал ни одного кадра. Показываем не только
-                            // «TLS 0 к/с», но и объяснение с действием.
-                            if !got_frame && !no_frame_warned {
-                                if let Some(at) = connected_at {
-                                    if at.elapsed() > Duration::from_secs(8) {
-                                        no_frame_warned = true;
-                                        spinner.set_spinning(false);
-                                        spinner.set_visible(false);
-                                        quality.set_text("Нет кадров");
-                                        hint.set_text(
-                                            "Соединение установлено, но сервер не прислал изображение.\n\
-                                             Нажмите «⟳» на панели или измените размер окна. \
-                                             Если экран остаётся чёрным, проверьте, что на сервере \
-                                             запущен рабочий стол (а не только вход в систему).",
-                                        );
-                                        hint.set_visible(true);
-                                    }
-                                }
-                            }
-                            return glib::ControlFlow::Continue;
+                    }
+                }
+
+                // Подключение установлено, но сервер так и не прислал ни
+                // одного кадра. Показываем не только «TLS 0 к/с», но и
+                // объяснение с действием.
+                if !got_frame && !no_frame_warned {
+                    if let Some(at) = connected_at {
+                        if at.elapsed() > Duration::from_secs(8) {
+                            no_frame_warned = true;
+                            spinner.set_spinning(false);
+                            spinner.set_visible(false);
+                            quality.set_text("Нет кадров");
+                            hint.set_text(
+                                "Соединение установлено, но сервер не прислал изображение.\n\
+                                 Нажмите «⟳» на панели или измените размер окна. \
+                                 Если экран остаётся чёрным, проверьте, что на сервере \
+                                 запущен рабочий стол (а не только вход в систему).",
+                            );
+                            hint.set_visible(true);
                         }
                     }
                 }
+                glib::ControlFlow::Continue
             });
         }
 

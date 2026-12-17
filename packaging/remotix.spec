@@ -1,5 +1,5 @@
 Name:           remotix
-Version:        1.12.1
+Version:        1.13.0
 Release:        1%{?dist}
 Summary:        Клиент удалённого доступа (RDP/SSH) для РЕД ОС
 License:        MIT
@@ -71,6 +71,13 @@ install -Dm644 LICENSE %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
 %{_datadir}/metainfo/remotix.metainfo.xml
 
 %changelog
+* Thu Dec 17 2026 Remotix Team <flytimopheev@gmail.com> - 1.13.0
+- RDP: графический конвейер EGFX (MS-RDPEGFX) — RemoteFX, Planar, ClearCodec,
+  RFX Progressive и Alpha; подтверждённые возможности сверяются с предложенными
+- RDP: меньше задержек — убраны полное сравнение и лишние копии кадра, кадр
+  отправляется только по изменению, опрос UI 4 мс и объединение кадров
+- Интерфейс: редизайн в духе MyXterm и Quasar, тема «Графит (тёмная)» по умолчанию
+- Сборка: MSRV Rust 1.94 из-за ironrdp-egfx; обновлён vendor.tar.zst
 * Fri Dec 11 2026 Remotix Team <flytimopheev@gmail.com> - 1.12.1
 - RDP: полный экран только для окна удалённой сессии, главное окно не затрагивается
 - RDP: явное доверие TLS-сертификату по кнопке с сохранением в профиле

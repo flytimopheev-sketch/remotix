@@ -1,9 +1,10 @@
 [package]
 name = "remotix"
-version = "1.12.1"
+version = "1.13.0"
 edition = "2021"
-# MSRV: slice::as_chunks (1.88), u64::is_multiple_of (1.87).
-rust-version = "1.88"
+# MSRV 1.94: новый стек IronRDP EGFX (ironrdp-egfx 0.5.1,
+# ironrdp-dvc 0.10.1, ironrdp-core 0.3.1) требует Rust 1.94.
+rust-version = "1.94"
 description = "Remotix — клиент удалённого доступа (RDP/VNC/SSH) для РЕД ОС"
 license = "MIT"
 authors = ["flytimopheev <flytimopheev@gmail.com>"]
@@ -51,10 +52,17 @@ ironrdp-echo = "0.4.0"
 ironrdp-svc = "0.8.0"
 # AsAny для собственного CLIPRDR-канала; крейт уже в vendor/.
 ironrdp-core = "0.2.1"
+# EGFX (MS-RDPEGFX): декодер и компоновщик RemoteFX/Planar/ClearCodec/
+# RFX Progressive/Alpha для оконных серверов. Новый стек IronRDP
+# сосуществует со старым через semver-несовместимые версии; тот же
+# исходник подключаем под другими именами для адаптера DVC.
+ironrdp-egfx = { version = "=0.5.1", default-features = false }
+ironrdp-dvc-new = { package = "ironrdp-dvc", version = "=0.10.1" }
+ironrdp-core-new = { package = "ironrdp-core", version = "=0.3.1" }
 # RDPDR (перенаправление дисков/принтеров) и RDPSND — спутник канала
 # rdpdr, без которого Windows не присылает IRP. Исходники IronRDP
-# 0.7.0/0.9.0 лежат в third_party/: upstream требует Rust 1.89, проекту
-# достаточно 1.88, а версии PDU/SVC совпадают с уже вендоренными.
+# 0.7.0/0.9.0 лежат в third_party/ (upstream требует Rust 1.89; MSRV
+# проекта — 1.94 из-за EGFX), а версии PDU/SVC совпадают с вендоренными.
 ironrdp-rdpdr = { version = "0.7.0", path = "third_party/ironrdp-rdpdr" }
 ironrdp-rdpsnd = { version = "0.9.0", path = "third_party/ironrdp-rdpsnd" }
 # TLS для RDP (rustls + ring — чистый Rust, без openssl для RDP-канала)

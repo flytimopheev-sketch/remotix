@@ -56,6 +56,18 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="1.13.0" date="2026-12-17">
+      <description>
+        <p>Поддержка графического конвейера RDP EGFX, оптимизация задержек RDP и новый интерфейс в духе MyXterm и Quasar.</p>
+        <ul>
+          <li>RDP: EGFX (MS-RDPEGFX) — RemoteFX, Planar, ClearCodec, RFX Progressive и Alpha, как в MyXterm</li>
+          <li>RDP: проверка подтверждённого набора возможностей и понятная ошибка вместо чёрного экрана</li>
+          <li>RDP: меньше задержек — кадр копируется только по изменению, объединение кадров и опрос UI 4 мс</li>
+          <li>Интерфейс: редизайн в духе MyXterm и Quasar, тема «Графит (тёмная)» по умолчанию</li>
+          <li>Сборка: MSRV Rust 1.94, обновлённые vendored-зависимости</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.12.1" date="2026-12-11">
       <description>
         <p>Заменяет 1.12.0: полный экран RDP вынесен в отдельное окно, добавлено явное доверие TLS-сертификату, домашняя папка включена по умолчанию, обновлён serde_json.</p>

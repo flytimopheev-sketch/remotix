@@ -111,7 +111,9 @@ pub struct MainWindow {
     quick_entry: Entry,
     status: Label,
     sidebar: ListBox,
-    welcome: Label,
+    welcome: GtkBox,
+    /// Счётчик подключений в заголовке боковой панели.
+    profiles_count: Label,
     /// Все профили из базы (до фильтрации) — для списка тегов.
     all: Rc<RefCell<Vec<Profile>>>,
     /// Строки боковой панели: индекс строки → группа/подключение.
@@ -140,25 +142,53 @@ impl MainWindow {
         let state = Rc::new(state);
 
         // ---------------- Шапка окна ----------------
+        // Современная шапка: слева фирменный знак и название, рядом основное
+        // действие, справа — поиск и меню. Как в MyXterm/Quasar, но в
+        // нативных виджетах GTK4 (совместимо с GTK 4.4).
         let header = HeaderBar::new();
-        let title = Label::new(Some("Remotix"));
-        title.add_css_class("title");
-        header.set_title_widget(Some(&title));
+        header.add_css_class("remotix-header");
+        // Пустой заголовочный виджет нужен, чтобы GTK не выводил в центре
+        // шапки системный заголовок окна поверх нашего фирменного блока.
+        let title_spacer = Label::new(None);
+        header.set_title_widget(Some(&title_spacer));
+
+        let logo = Label::new(Some("R"));
+        logo.add_css_class("remotix-logo-mark");
+        logo.set_size_request(28, 28);
+        logo.set_valign(gtk4::Align::Center);
+        let brand_title = Label::new(Some("Remotix"));
+        brand_title.add_css_class("remotix-brand-title");
+        brand_title.set_valign(gtk4::Align::Center);
+        let brand_version = Label::new(Some(concat!("v", env!("CARGO_PKG_VERSION"))));
+        brand_version.add_css_class("remotix-brand-version");
+        brand_version.set_valign(gtk4::Align::Center);
+        let brand = GtkBox::new(Orientation::Horizontal, 7);
+        brand.add_css_class("remotix-brand");
+        brand.append(&logo);
+        brand.append(&brand_title);
+        brand.append(&brand_version);
+        header.pack_start(&brand);
 
         let new_btn = Button::with_label("Новый профиль");
         new_btn.add_css_class("suggested-action");
+        new_btn.add_css_class("remotix-new-profile");
         new_btn.set_tooltip_text(Some("Создать профиль подключения (Ctrl+N)"));
         header.pack_start(&new_btn);
 
         let search = SearchEntry::new();
-        search.set_placeholder_text(Some("Поиск по названию, адресу или логину"));
-        search.set_hexpand(true);
-        header.pack_end(&search);
+        search.set_placeholder_text(Some("Поиск: имя, адрес, логин"));
+        search.add_css_class("remotix-search");
+        search.set_width_chars(26);
+        search.set_max_width_chars(36);
 
         let menu_button = MenuButton::new();
         menu_button.set_icon_name("open-menu-symbolic");
+        menu_button.add_css_class("remotix-menu-button");
         menu_button.set_tooltip_text(Some("Главное меню"));
+        // pack_end добавляет справа налево: сначала меню (крайняя правая
+        // кнопка), затем поиск левее него.
         header.pack_end(&menu_button);
+        header.pack_end(&search);
 
         // ---------------- Боковая панель ----------------
         let sidebar = ListBox::new();
@@ -170,8 +200,13 @@ impl MainWindow {
         sidebar.set_activate_on_single_click(false);
         sidebar.add_css_class("remotix-sidebar");
 
+        let quick_caption = Label::new(Some("БЫСТРОЕ ПОДКЛЮЧЕНИЕ"));
+        quick_caption.set_xalign(0.0);
+        quick_caption.add_css_class("remotix-section-caption");
+
         let quick_entry = Entry::new();
-        quick_entry.set_placeholder_text(Some("Быстро: host, user@host, rdp://host"));
+        quick_entry.set_placeholder_text(Some("host, user@host, rdp://host"));
+        quick_entry.add_css_class("remotix-quick-entry");
         quick_entry.set_tooltip_text(Some(
             "Подключение без создания профиля. По умолчанию SSH; схемы rdp://, \
              vnc:// и ssh:// выбирают протокол, порт можно указать через двоеточие. \
@@ -179,34 +214,53 @@ impl MainWindow {
         ));
         let quick_btn = Button::with_label("Подключиться");
         quick_btn.add_css_class("suggested-action");
+        quick_btn.add_css_class("remotix-quick-btn");
+        quick_btn.set_hexpand(true);
 
-        let quick_box = GtkBox::new(Orientation::Vertical, 6);
+        let quick_box = GtkBox::new(Orientation::Vertical, 7);
         for m in ["margin-top", "margin-bottom", "margin-start", "margin-end"] {
-            quick_box.set_property(m, 10);
+            quick_box.set_property(m, 12);
         }
         // Карточка: скруглённый фон выделит блок поиска/подключения
         // над остальной панелью.
         quick_box.add_css_class("remotix-quick");
+        quick_box.append(&quick_caption);
         quick_box.append(&quick_entry);
         quick_box.append(&quick_btn);
 
         // Фильтр по тегу + кнопка создания группы.
         let tags_list = StringList::new(&["Все теги"]);
         let tags_combo = DropDown::builder().model(&tags_list).selected(0).build();
+        tags_combo.add_css_class("remotix-tags-combo");
         tags_combo.set_hexpand(true);
         tags_combo.set_tooltip_text(Some("Показать подключения только с этим тегом"));
         let new_group_btn = Button::from_icon_name("folder-new-symbolic");
+        new_group_btn.add_css_class("remotix-icon-button");
         new_group_btn.set_tooltip_text(Some("Новая группа подключений"));
 
         let tag_label = Label::new(Some("Тег:"));
         tag_label.add_css_class("remotix-field-caption");
         let filter_row = GtkBox::new(Orientation::Horizontal, 6);
-        for m in ["margin-bottom", "margin-start", "margin-end"] {
-            filter_row.set_property(m, 8);
-        }
+        filter_row.add_css_class("remotix-filter-row");
+        filter_row.set_margin_start(12);
+        filter_row.set_margin_end(12);
+        filter_row.set_margin_top(2);
+        filter_row.set_margin_bottom(6);
         filter_row.append(&tag_label);
         filter_row.append(&tags_combo);
         filter_row.append(&new_group_btn);
+
+        // Заголовок списка подключений со счётчиком.
+        let sidebar_heading = GtkBox::new(Orientation::Horizontal, 6);
+        sidebar_heading.add_css_class("remotix-sidebar-heading");
+        let sidebar_heading_label = Label::new(Some("ПОДКЛЮЧЕНИЯ"));
+        sidebar_heading_label.set_xalign(0.0);
+        sidebar_heading_label.set_hexpand(true);
+        sidebar_heading_label.add_css_class("remotix-section-caption");
+        let profiles_count = Label::new(Some("0"));
+        profiles_count.add_css_class("remotix-count-pill");
+        sidebar_heading.append(&sidebar_heading_label);
+        sidebar_heading.append(&profiles_count);
 
         let scroll = ScrolledWindow::new();
         scroll.set_child(Some(&sidebar));
@@ -214,9 +268,11 @@ impl MainWindow {
         scroll.set_hscrollbar_policy(gtk4::PolicyType::Never);
 
         let sidebar_box = GtkBox::new(Orientation::Vertical, 0);
+        sidebar_box.add_css_class("remotix-sidebar-box");
         sidebar_box.append(&quick_box);
         sidebar_box.append(&gtk4::Separator::new(Orientation::Horizontal));
         sidebar_box.append(&filter_row);
+        sidebar_box.append(&sidebar_heading);
         sidebar_box.append(&scroll);
 
         // ---------------- Вкладки сессий ----------------
@@ -226,17 +282,41 @@ impl MainWindow {
         notebook.set_show_border(false);
         notebook.set_tab_pos(gtk4::PositionType::Top);
 
-        let welcome = Label::new(Some(
-            "Нет активных сессий\n\nВыберите подключение в списке слева\nили создайте новое — «Новый профиль»",
+        // Приветственная карточка вместо голого текста: показывается, когда
+        // нет открытых вкладок (поверх пустого блокнота).
+        let welcome = GtkBox::new(Orientation::Vertical, 10);
+        welcome.add_css_class("remotix-welcome");
+        welcome.set_halign(gtk4::Align::Center);
+        welcome.set_valign(gtk4::Align::Center);
+        let welcome_icon = Image::from_icon_name("utilities-terminal-symbolic");
+        welcome_icon.set_pixel_size(42);
+        welcome_icon.add_css_class("remotix-welcome-icon");
+        let welcome_title = Label::new(Some("Добро пожаловать в Remotix"));
+        welcome_title.add_css_class("remotix-welcome-title");
+        let welcome_text = Label::new(Some(
+            "Выберите подключение в списке слева или создайте новое.\n\
+             Быстрое подключение: host, user@host, rdp://host",
         ));
-        welcome.set_justify(gtk4::Justification::Center);
-        welcome.add_css_class("remotix-empty");
+        welcome_text.set_justify(gtk4::Justification::Center);
+        welcome_text.set_wrap(true);
+        welcome_text.set_max_width_chars(54);
+        welcome_text.add_css_class("remotix-welcome-text");
+        let welcome_btn = Button::with_label("Создать профиль");
+        welcome_btn.add_css_class("suggested-action");
+        welcome_btn.add_css_class("remotix-welcome-cta");
+        welcome_btn.set_halign(gtk4::Align::Center);
+        welcome_btn.set_margin_top(6);
+        welcome.append(&welcome_icon);
+        welcome.append(&welcome_title);
+        welcome.append(&welcome_text);
+        welcome.append(&welcome_btn);
 
         let overlay = Overlay::new();
         overlay.set_child(Some(&notebook));
         overlay.add_overlay(&welcome);
 
         let paned = Paned::new(Orientation::Horizontal);
+        paned.add_css_class("remotix-main-paned");
         paned.set_start_child(Some(&sidebar_box));
         paned.set_end_child(Some(&overlay));
         paned.set_position(300);
@@ -253,12 +333,12 @@ impl MainWindow {
         // ---------------- Строка состояния ----------------
         let status = Label::new(Some("Готово"));
         status.set_xalign(0.0);
-        // Фиксированная ширина: иначе длинный текст (например, ошибка
-        // подключения) растягивает строку состояния и сдвигает кнопки —
-        // и растягивает всё окно. Полный текст — во всплывающей подсказке.
+        // Ограничение ширины: иначе длинный текст (например, ошибка
+        // подключения) растягивает строку состояния и всё окно. Полный
+        // текст — во всплывающей подсказке.
         status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         status.set_lines(1);
-        status.set_width_chars(60);
+        status.set_max_width_chars(60);
 
         let history_btn = Button::from_icon_name("view-history-symbolic");
         history_btn.set_tooltip_text(Some("Журнал подключений"));
@@ -269,15 +349,24 @@ impl MainWindow {
             "Ctrl+N — профиль · Ctrl+F — поиск · Ctrl+L — блокировка · Ctrl+Q — выход",
         ));
         hints.add_css_class("remotix-hint");
+        hints.set_halign(gtk4::Align::End);
+        hints.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
-        let statusbar = GtkBox::new(Orientation::Horizontal, 12);
+        // Распорка прижимает подсказки к правому краю, а кнопки остаются
+        // рядом со статусом слева.
+        let status_spacer = GtkBox::new(Orientation::Horizontal, 0);
+        status_spacer.set_hexpand(true);
+
+        let statusbar = GtkBox::new(Orientation::Horizontal, 8);
         statusbar.add_css_class("remotix-statusbar");
         statusbar.append(&status);
         statusbar.append(&history_btn);
         statusbar.append(&sftp_btn);
+        statusbar.append(&status_spacer);
         statusbar.append(&hints);
 
         let root = GtkBox::new(Orientation::Vertical, 0);
+        root.add_css_class("remotix-root");
         root.append(&paned);
         root.append(&statusbar);
 
@@ -292,6 +381,7 @@ impl MainWindow {
             status,
             sidebar: sidebar.clone(),
             welcome,
+            profiles_count,
             all: Rc::new(RefCell::new(Vec::new())),
             rows: Rc::new(RefCell::new(Vec::new())),
             collapsed: Rc::new(RefCell::new(collapsed0)),
@@ -309,6 +399,10 @@ impl MainWindow {
         {
             let win = win.clone();
             new_btn.connect_clicked(move |_| win.open_profile_editor(None));
+        }
+        {
+            let win = win.clone();
+            welcome_btn.connect_clicked(move |_| win.open_profile_editor(None));
         }
         {
             let win = win.clone();
@@ -540,6 +634,13 @@ impl MainWindow {
         // введёт в поиск.
         let filtered = !filter.is_empty() || tag.is_some();
         self.rebuild_sidebar(&groups, &visible, filtered);
+        if filtered {
+            self.profiles_count
+                .set_text(&format!("{} / {}", visible.len(), all_profiles.len()));
+        } else {
+            self.profiles_count
+                .set_text(&all_profiles.len().to_string());
+        }
 
         // Восстанавливаем выделение прежнего профиля.
         if let Some(id) = selected_id {
@@ -706,7 +807,7 @@ impl MainWindow {
 
             if let Some(profiles) = parent.and_then(|id| by_group.get(&id)) {
                 for profile in profiles {
-                    let row = (ui.build_profile_row)(profile, depth + 1);
+                    let row = (ui.build_profile_row)(profile, depth);
                     ui.sidebar.append(&row);
                     ui.rows
                         .push(SideRow::Profile(Box::new((**profile).clone())));
@@ -763,9 +864,11 @@ impl MainWindow {
         let _ = self.state.db.set_setting("ui.collapsed_groups", &value);
     }
 
-    /// Строка профиля в боковой панели: название, протокол, адрес.
+    /// Строка профиля в боковой панели: цветная полоса протокола, название,
+    /// метка, адрес и теги (карточка в стиле MyXterm).
     fn build_profile_row(&self, profile: &Profile, depth: usize) -> ListBoxRow {
         let row = ListBoxRow::new();
+        row.add_css_class("remotix-profile-row");
 
         let name = Label::new(Some(&profile.name));
         name.set_xalign(0.0);
@@ -775,11 +878,17 @@ impl MainWindow {
 
         let tag = Label::new(Some(profile.protocol.as_str()));
         tag.add_css_class("remotix-tag");
-        // Цвет метки — в зависимости от протокола.
+        // Цвет метки — в зависимости от протокола (семантические классы
+        // оставлены для светлой темы, собственные — для палитр).
         tag.add_css_class(match profile.protocol {
             Protocol::Ssh => "success",
             Protocol::Rdp => "accent",
             Protocol::Vnc => "warning",
+        });
+        tag.add_css_class(match profile.protocol {
+            Protocol::Ssh => "remotix-tag-ssh",
+            Protocol::Rdp => "remotix-tag-rdp",
+            Protocol::Vnc => "remotix-tag-vnc",
         });
 
         let title_row = GtkBox::new(Orientation::Horizontal, 8);
@@ -809,14 +918,36 @@ impl MainWindow {
         };
 
         let box_ = GtkBox::new(Orientation::Vertical, 2);
-        box_.set_margin_start(8 + 16 * depth as i32);
+        box_.set_hexpand(true);
+        box_.set_margin_start(8);
         box_.append(&title_row);
         box_.append(&details);
         if let Some(tags_label) = &tags_label {
             box_.append(tags_label);
         }
 
-        row.set_child(Some(&box_));
+        // Цветная полоса слева, как на карточках MyXterm: цвет зависит от
+        // протокола (SSH — зелёный, RDP — фиолетовый, VNC — оранжевый).
+        let stripe = GtkBox::new(Orientation::Vertical, 0);
+        stripe.add_css_class("remotix-profile-stripe");
+        stripe.add_css_class(match profile.protocol {
+            Protocol::Ssh => "remotix-proto-ssh",
+            Protocol::Rdp => "remotix-proto-rdp",
+            Protocol::Vnc => "remotix-proto-vnc",
+        });
+        stripe.set_size_request(3, -1);
+        stripe.set_valign(gtk4::Align::Fill);
+        stripe.set_vexpand(true);
+
+        let card = GtkBox::new(Orientation::Horizontal, 8);
+        card.add_css_class("remotix-profile-card");
+        // Вложенность сдвигает всю карточку вместе с цветной полосой, а не
+        // только текст — так строка остаётся компактной на любой глубине.
+        card.set_margin_start(16 * depth as i32);
+        card.append(&stripe);
+        card.append(&box_);
+
+        row.set_child(Some(&card));
 
         // Контекстное меню профиля (правая кнопка мыши).
         {
@@ -936,21 +1067,22 @@ impl MainWindow {
         is_collapsed: bool,
     ) -> ListBoxRow {
         let row = ListBoxRow::new();
+        row.add_css_class("remotix-group-row");
 
         let arrow = Label::new(Some(if is_collapsed { "▸" } else { "▾" }));
+        arrow.add_css_class("remotix-group-arrow");
         let title = Label::new(Some(name));
         title.set_xalign(0.0);
         title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         title.set_hexpand(true);
-        title.add_css_class("remotix-profile-name");
+        title.add_css_class("remotix-group-title");
 
         let counter = Label::new(Some(count.to_string().as_str()));
-        counter.add_css_class("remotix-field-caption");
+        counter.add_css_class("remotix-group-count");
 
         let box_ = GtkBox::new(Orientation::Horizontal, 6);
+        box_.add_css_class("remotix-group-box");
         box_.set_margin_start(4 + 16 * depth as i32);
-        box_.set_margin_top(4);
-        box_.set_margin_bottom(4);
         box_.append(&arrow);
         box_.append(&title);
         box_.append(&counter);
@@ -1018,15 +1150,6 @@ impl MainWindow {
             button.connect_clicked(move |_| action());
             container.append(&button);
         };
-
-        let win = self.clone();
-        add_item(
-            &box_,
-            "Добавить подгруппу…",
-            Box::new(move || {
-                win.ask_create_group(Some(id));
-            }),
-        );
 
         let win = self.clone();
         add_item(

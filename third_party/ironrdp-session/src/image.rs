@@ -8,7 +8,7 @@ use ironrdp_graphics::rectangle_processing::Region;
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use tracing::{debug, trace};
 
-use crate::{SessionResult, custom_err};
+use crate::{SessionError, SessionErrorExt as _, SessionResult, custom_err};
 
 const TILE_SIZE: u16 = 64;
 
@@ -200,9 +200,74 @@ impl DecodedImage {
         self.height
     }
 
+    /// Пересоздаёт буфер под новый размер вывода графического конвейера
+    /// (EGFX ResetGraphics), сохраняя текущий указатель и перерисовывая его.
+    ///
+    /// Перенесено из ironrdp-session 0.13: старый ActiveStage не умеет
+    /// компонировать EGFX, поэтому сброс и наложение областей делает Remotix.
+    pub fn reset_preserving_pointer(&mut self, width: u16, height: u16) -> SessionResult<()> {
+        let len = usize::from(width)
+            .checked_mul(usize::from(height))
+            .and_then(|pixels| pixels.checked_mul(usize::from(self.pixel_format.bytes_per_pixel())))
+            .ok_or_else(|| SessionError::general("reset graphics framebuffer dimensions overflow"))?;
+        let additional = len.saturating_sub(self.data.len());
+        self.data
+            .try_reserve_exact(additional)
+            .map_err(|error| SessionError::custom("allocate reset graphics framebuffer", error))?;
+        self.data.clear();
+        self.data.resize(len, 0);
+        self.width = width;
+        self.height = height;
+        self.pointer_src_rect = InclusiveRectangle::empty();
+        self.pointer_draw_x = 0;
+        self.pointer_draw_y = 0;
+        self.pointer_backbuffer.clear();
+        self.pointer_visible_on_screen = true;
+
+        if self.pointer.is_some() {
+            let show_pointer = self.show_pointer;
+            self.show_pointer = true;
+            self.recalculate_pointer_geometry();
+            self.show_pointer = show_pointer;
+            if show_pointer {
+                self.apply_pointer_layer(PointerLayer::Pointer)?;
+            }
+        }
+
+        Ok(())
+    }
+
     /// Returns `true` if the rectangle fits entirely within the image bounds.
     fn rect_fits(&self, rect: &InclusiveRectangle) -> bool {
-        rect.right < self.width && rect.bottom < self.height
+        rect.left <= rect.right
+            && rect.top <= rect.bottom
+            && rect.left < self.width
+            && rect.top < self.height
+            && rect.right < self.width
+            && rect.bottom < self.height
+    }
+
+    fn require_bitmap_data_size(
+        data: &[u8],
+        update_rectangle: &InclusiveRectangle,
+        source_width: u16,
+        bytes_per_pixel: usize,
+    ) -> SessionResult<()> {
+        let pixel_count = usize::from(source_width)
+            .checked_mul(usize::from(update_rectangle.height()))
+            .ok_or_else(|| SessionError::general("bitmap rectangle dimensions overflow"))?;
+        let expected_length = pixel_count
+            .checked_mul(bytes_per_pixel)
+            .ok_or_else(|| SessionError::general("bitmap source dimensions overflow"))?;
+
+        if data.len() != expected_length {
+            return Err(SessionError::reason(
+                "apply_rgba32",
+                "invalid bitmap source length",
+            ));
+        }
+
+        Ok(())
     }
 
     fn apply_pointer_layer(&mut self, layer: PointerLayer) -> SessionResult<Option<InclusiveRectangle>> {
@@ -809,7 +874,6 @@ impl DecodedImage {
         }
     }
 
-    #[cfg(feature = "qoi")]
     fn apply_rgba32_iter<'a, I>(
         &mut self,
         rgba32: I,
@@ -854,14 +918,26 @@ impl DecodedImage {
         Ok(update_rectangle)
     }
 
-    #[cfg(feature = "qoi")]
-    pub(crate) fn apply_rgba32(
+    /// Накладывает область RGBA8888 (как её отдаёт компоновщик EGFX) в кадр
+    /// BgrA32, корректно убирая и возвращая программный указатель.
+    ///
+    /// Область включительная (inclusive); `rgba32` — плотно упакованные
+    /// строки RGBA сверху вниз. `flip = true` — снизу вверх.
+    pub fn apply_rgba32(
         &mut self,
         rgba32: &[u8],
         update_rectangle: &InclusiveRectangle,
         flip: bool,
     ) -> SessionResult<InclusiveRectangle> {
         const SRC_COLOR_DEPTH: usize = 4;
+        if !self.rect_fits(update_rectangle) {
+            debug!(
+                "Skipping rgba32 update {:?} outside image bounds {}x{}",
+                update_rectangle, self.width, self.height,
+            );
+            return Ok(InclusiveRectangle::empty());
+        }
+        Self::require_bitmap_data_size(rgba32, update_rectangle, update_rectangle.width(), SRC_COLOR_DEPTH)?;
         let rectangle_width = usize::from(update_rectangle.width());
         let lines = rgba32.chunks_exact(rectangle_width * SRC_COLOR_DEPTH);
         if flip {
