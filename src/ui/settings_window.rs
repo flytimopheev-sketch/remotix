@@ -375,10 +375,6 @@ fn rdp_page(settings: &Settings) -> gtk4::Box {
         0,
     );
 
-    let ctrl_alt_del = Switch::new();
-    ctrl_alt_del.set_active(settings.rdp_send_ctrl_alt_del());
-    ctrl_alt_del.set_halign(gtk4::Align::Start);
-
     let grid = Grid::new();
     grid.set_row_spacing(8);
     grid.set_column_spacing(12);
@@ -386,7 +382,6 @@ fn rdp_page(settings: &Settings) -> gtk4::Box {
     add_row(&grid, 1, "NLA (CredSSP):", &nla);
     add_row(&grid, 2, "Буфер обмена:", &clipboard);
     add_row(&grid, 3, "Глубина цвета:", &depth);
-    add_row(&grid, 4, "Ctrl+Alt+Del:", &ctrl_alt_del);
     page.append(&grid);
 
     let hint = Label::new(Some(
@@ -441,16 +436,6 @@ fn rdp_page(settings: &Settings) -> gtk4::Box {
             let _ = settings.set(
                 "rdp.color_depth",
                 &crate::settings::Value::Number(s.value() as i64),
-            );
-        });
-    }
-    {
-        let settings = settings.clone();
-        let ctrl_alt_del = ctrl_alt_del.clone();
-        ctrl_alt_del.connect_active_notify(move |s| {
-            let _ = settings.set(
-                "rdp.send_ctrl_alt_del",
-                &crate::settings::Value::Flag(s.is_active()),
             );
         });
     }

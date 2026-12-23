@@ -51,6 +51,30 @@ pub struct Processor {
 }
 
 impl Processor {
+    /// Resets per-share state after a Deactivation-Reactivation Sequence
+    /// (MS-RDPBCGR 1.3.1.3): the new share has a new share id and freshly
+    /// negotiated pointer settings, while caches and codec contexts belong
+    /// to the old share and must not leak into the new one.
+    pub fn reactivate(
+        &mut self,
+        user_channel_id: u16,
+        io_channel_id: u16,
+        share_id: u32,
+        enable_server_pointer: bool,
+        pointer_software_rendering: bool,
+    ) {
+        self.complete_data = CompleteData::new();
+        self.rfx_handler = rfx::DecodingContext::new();
+        self.marker_processor = FrameMarkerProcessor::new(user_channel_id, io_channel_id, share_id);
+        self.bitmap_stream_decoder = BitmapStreamDecoder::default();
+        self.pointer_cache = PointerCache::default();
+        self.use_system_pointer = true;
+        self.mouse_pos_update = None;
+        self.enable_server_pointer = enable_server_pointer;
+        self.pointer_software_rendering = pointer_software_rendering;
+        self.palette = Palette::system_default();
+    }
+
     pub fn update_mouse_pos(&mut self, x: u16, y: u16) {
         self.mouse_pos_update = Some((x, y));
     }

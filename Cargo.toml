@@ -1,6 +1,6 @@
 [package]
 name = "remotix"
-version = "1.13.0"
+version = "1.14.0"
 edition = "2021"
 # MSRV 1.94: новый стек IronRDP EGFX (ironrdp-egfx 0.5.1,
 # ironrdp-dvc 0.10.1, ironrdp-core 0.3.1) требует Rust 1.94.
@@ -59,6 +59,12 @@ ironrdp-core = "0.2.1"
 ironrdp-egfx = { version = "=0.5.1", default-features = false }
 ironrdp-dvc-new = { package = "ironrdp-dvc", version = "=0.10.1" }
 ironrdp-core-new = { package = "ironrdp-core", version = "=0.3.1" }
+# Server Redirection / RDSTLS / connect-time auto-detect decoders from pdu 0.11.1
+# (vendored and already locked): pdu 0.9 has no ServerRedirectionPdu and its
+# connection-confirm decoder predates opaque routing tokens.
+ironrdp-pdu-new = { package = "ironrdp-pdu", version = "=0.11.1", features = ["std"] }
+# SHA-256 fingerprint of the handover target certificate (sha2 0.11, locked/vendored).
+sha2 = "0.11"
 # RDPDR (перенаправление дисков/принтеров) и RDPSND — спутник канала
 # rdpdr, без которого Windows не присылает IRP. Исходники IronRDP
 # 0.7.0/0.9.0 лежат в third_party/ (upstream требует Rust 1.89; MSRV

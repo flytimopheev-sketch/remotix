@@ -494,6 +494,30 @@ impl ActiveStage {
         self.enable_server_pointer = enable_server_pointer;
     }
 
+    /// Applies the freshly negotiated parameters of a completed
+    /// Deactivation-Reactivation Sequence (MS-RDPBCGR 1.3.1.3).
+    pub fn reactivate(
+        &mut self,
+        io_channel_id: u16,
+        user_channel_id: u16,
+        share_id: u32,
+        enable_server_pointer: bool,
+        pointer_software_rendering: bool,
+    ) {
+        self.io_channel_id = io_channel_id;
+        self.enable_server_pointer = enable_server_pointer;
+        self.x224_processor
+            .set_channel_ids(user_channel_id, io_channel_id);
+        self.x224_processor.set_share_id(share_id);
+        self.fast_path_processor.reactivate(
+            user_channel_id,
+            io_channel_id,
+            share_id,
+            enable_server_pointer,
+            pointer_software_rendering,
+        );
+    }
+
     /// Encodes client-side graceful shutdown request. Note that upon sending this request,
     /// client should wait for server's ShutdownDenied PDU before closing the connection.
     ///

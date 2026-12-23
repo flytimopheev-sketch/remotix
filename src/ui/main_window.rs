@@ -142,9 +142,9 @@ impl MainWindow {
         let state = Rc::new(state);
 
         // ---------------- Шапка окна ----------------
-        // Современная шапка: слева фирменный знак и название, рядом основное
-        // действие, справа — поиск и меню. Как в MyXterm/Quasar, но в
-        // нативных виджетах GTK4 (совместимо с GTK 4.4).
+        // Чистая современная шапка: слева фирменный знак, название и версия,
+        // справа — только главное меню. Быстрые действия и поиск живут в
+        // боковой панели и в приветственной карточке, не перегружая шапку.
         let header = HeaderBar::new();
         header.add_css_class("remotix-header");
         // Пустой заголовочный виджет нужен, чтобы GTK не выводил в центре
@@ -152,43 +152,25 @@ impl MainWindow {
         let title_spacer = Label::new(None);
         header.set_title_widget(Some(&title_spacer));
 
-        let logo = Label::new(Some("R"));
-        logo.add_css_class("remotix-logo-mark");
-        logo.set_size_request(28, 28);
-        logo.set_valign(gtk4::Align::Center);
+        let logo = crate::ui::logo::header_logo(30);
         let brand_title = Label::new(Some("Remotix"));
         brand_title.add_css_class("remotix-brand-title");
         brand_title.set_valign(gtk4::Align::Center);
         let brand_version = Label::new(Some(concat!("v", env!("CARGO_PKG_VERSION"))));
         brand_version.add_css_class("remotix-brand-version");
         brand_version.set_valign(gtk4::Align::Center);
-        let brand = GtkBox::new(Orientation::Horizontal, 7);
+        let brand = GtkBox::new(Orientation::Horizontal, 8);
         brand.add_css_class("remotix-brand");
         brand.append(&logo);
         brand.append(&brand_title);
         brand.append(&brand_version);
         header.pack_start(&brand);
 
-        let new_btn = Button::with_label("Новый профиль");
-        new_btn.add_css_class("suggested-action");
-        new_btn.add_css_class("remotix-new-profile");
-        new_btn.set_tooltip_text(Some("Создать профиль подключения (Ctrl+N)"));
-        header.pack_start(&new_btn);
-
-        let search = SearchEntry::new();
-        search.set_placeholder_text(Some("Поиск: имя, адрес, логин"));
-        search.add_css_class("remotix-search");
-        search.set_width_chars(26);
-        search.set_max_width_chars(36);
-
         let menu_button = MenuButton::new();
         menu_button.set_icon_name("open-menu-symbolic");
         menu_button.add_css_class("remotix-menu-button");
         menu_button.set_tooltip_text(Some("Главное меню"));
-        // pack_end добавляет справа налево: сначала меню (крайняя правая
-        // кнопка), затем поиск левее него.
         header.pack_end(&menu_button);
-        header.pack_end(&search);
 
         // ---------------- Боковая панель ----------------
         let sidebar = ListBox::new();
@@ -227,6 +209,18 @@ impl MainWindow {
         quick_box.append(&quick_caption);
         quick_box.append(&quick_entry);
         quick_box.append(&quick_btn);
+
+        // Поиск перенесён из шапки в боковую панель: функция и Ctrl+F
+        // сохраняются, а верхняя панель остаётся чистой.
+        let search = SearchEntry::new();
+        search.set_placeholder_text(Some("Поиск: имя, адрес, логин"));
+        search.add_css_class("remotix-search");
+        search.set_hexpand(true);
+        search.set_margin_start(12);
+        search.set_margin_end(12);
+        search.set_margin_top(8);
+        search.set_margin_bottom(2);
+        search.set_tooltip_text(Some("Поиск по имени, адресу и логину (Ctrl+F)"));
 
         // Фильтр по тегу + кнопка создания группы.
         let tags_list = StringList::new(&["Все теги"]);
@@ -271,6 +265,7 @@ impl MainWindow {
         sidebar_box.add_css_class("remotix-sidebar-box");
         sidebar_box.append(&quick_box);
         sidebar_box.append(&gtk4::Separator::new(Orientation::Horizontal));
+        sidebar_box.append(&search);
         sidebar_box.append(&filter_row);
         sidebar_box.append(&sidebar_heading);
         sidebar_box.append(&scroll);
@@ -396,10 +391,6 @@ impl MainWindow {
         };
 
         // ---------------- Обработчики ----------------
-        {
-            let win = win.clone();
-            new_btn.connect_clicked(move |_| win.open_profile_editor(None));
-        }
         {
             let win = win.clone();
             welcome_btn.connect_clicked(move |_| win.open_profile_editor(None));
@@ -2706,5 +2697,75 @@ mod tests {
             !rdp_credentials_missing(&profile),
             "SSH не требует RDP-диалога"
         );
+    }
+
+    /// Живой smoke-тест главного окна под X11 для визуальной проверки шапки,
+    /// логотипа и поиска в боковой панели. Запускается вручную с `--ignored`.
+    #[test]
+    #[ignore = "требует X11; используется для визуальной проверки интерфейса"]
+    fn live_main_window_header_smoke() {
+        use crate::models::NewProfile;
+
+        if gtk4::init().is_err() {
+            return;
+        }
+        let db = crate::db::repository::Database::open(":memory:").expect("БД в памяти");
+        let key = [7u8; 32];
+        for (name, protocol, host, port, tags) in [
+            (
+                "RED OS — рабочий стол",
+                Protocol::Rdp,
+                "192.168.10.20",
+                3389,
+                vec!["работа".to_string()],
+            ),
+            (
+                "Продакшен SSH",
+                Protocol::Ssh,
+                "prod.example.ru",
+                22,
+                vec!["серверы".to_string()],
+            ),
+            (
+                "Офисный VNC",
+                Protocol::Vnc,
+                "192.168.10.31",
+                5900,
+                vec!["офис".to_string()],
+            ),
+        ] {
+            db.add_profile(
+                &key,
+                &NewProfile {
+                    name: name.to_string(),
+                    protocol: Some(protocol),
+                    host: host.to_string(),
+                    port,
+                    username: Some("admin".to_string()),
+                    tags,
+                    ..NewProfile::default()
+                },
+            )
+            .expect("профиль");
+        }
+
+        crate::ui::theme::install();
+        let state = crate::app::AppState::new(Rc::new(db), key);
+        let main = MainWindow::new(state);
+        let window = gtk4::Window::new();
+        window.set_title(Some("remotix-live-main"));
+        window.set_titlebar(Some(&main.header));
+        window.set_default_size(1120, 720);
+        window.set_child(Some(&main.root));
+        crate::ui::theme::apply(crate::ui::theme::DEFAULT_THEME, &window);
+        window.present();
+
+        let main_loop = glib::MainLoop::new(None, false);
+        let quit = main_loop.clone();
+        glib::timeout_add_seconds_local(120, move || {
+            quit.quit();
+            glib::ControlFlow::Break
+        });
+        main_loop.run();
     }
 }

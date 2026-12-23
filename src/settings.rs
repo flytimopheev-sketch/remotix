@@ -198,11 +198,6 @@ impl Settings {
     pub fn rdp_color_depth(&self) -> i64 {
         self.number("rdp.color_depth", 32).clamp(16, 32)
     }
-
-    /// Отправлять `Ctrl+Alt+Del` в удалённую сессию.
-    pub fn rdp_send_ctrl_alt_del(&self) -> bool {
-        self.flag("rdp.send_ctrl_alt_del", true)
-    }
 }
 
 #[cfg(test)]

@@ -147,6 +147,9 @@ pub struct ClientConnector {
     /// The client address to be used in the Client Info PDU.
     pub client_addr: SocketAddr,
     pub static_channels: StaticChannelSet,
+    /// Client Cluster Data (MS-RDPBCGR 2.2.1.3.1) sent in GCC when the
+    /// connection follows a server handover (RDSTLS). `None` normally.
+    cluster_data: Option<gcc::ClientClusterData>,
     /// MCS message channel ID assigned by the server, once negotiated.
     pub message_channel_id: Option<u16>,
     /// The server's GCC SC_SECURITY block, captured during the Basic Settings
@@ -168,10 +171,19 @@ impl ClientConnector {
             state: ClientConnectorState::ConnectionInitiationSendRequest,
             client_addr,
             static_channels: StaticChannelSet::new(),
+            cluster_data: None,
             message_channel_id: None,
             server_security: None,
             security: None,
         }
+    }
+
+    /// Attach Client Cluster Data sent in GCC (used when following a server
+    /// handover with RDSTLS, so the server knows the redirected session ID).
+    #[must_use]
+    pub fn with_cluster_data(mut self, cluster_data: gcc::ClientClusterData) -> Self {
+        self.cluster_data = Some(cluster_data);
+        self
     }
 
     #[must_use]
@@ -439,8 +451,12 @@ impl Sequence for ClientConnector {
             ClientConnectorState::BasicSettingsExchangeSendInitial { selected_protocol } => {
                 debug!("Basic Settings Exchange");
 
-                let client_gcc_blocks =
-                    create_gcc_blocks(&self.config, selected_protocol, self.static_channels.values())?;
+                let client_gcc_blocks = create_gcc_blocks(
+                    &self.config,
+                    selected_protocol,
+                    self.static_channels.values(),
+                    self.cluster_data.as_ref(),
+                )?;
 
                 let connect_initial =
                     mcs::ConnectInitial::with_gcc_blocks(client_gcc_blocks).map_err(ConnectorError::decode)?;
@@ -822,8 +838,13 @@ impl Sequence for ClientConnector {
                                 desktop_size,
                                 enable_server_pointer,
                                 pointer_software_rendering,
+                                // The activation factory outlives the connection
+                                // sequence and is used for Deactivation-Reactivation.
+                                // It never needs the password, so keep a sanitized
+                                // copy instead of retaining the secret for the
+                                // whole session.
                                 activation_factory: ConnectionActivationFactory::new(
-                                    self.config.clone(),
+                                    password_free_config(&self.config),
                                     connection_activation.io_channel_id(),
                                     connection_activation.user_channel_id(),
                                 ),
@@ -1075,6 +1096,30 @@ impl ClientConnector {
         Written::from_size(secured_len)
     }
 
+    /// Encodes a connect-time Auto-Detect Response on the given MCS channel,
+    /// applying the Standard RDP Security envelope when the RC4 cryptor is
+    /// armed. Used by the blocking finalize loop for requests (for example a
+    /// bandwidth measurement on a non-message channel) that the connector's
+    /// own state machine does not answer.
+    pub fn encode_autodetect_response(
+        &self,
+        io_channel_id: u16,
+        user_channel_id: u16,
+        channel_id: u16,
+        response: &rdp::autodetect::AutoDetectRspPdu,
+        output: &mut WriteBuf,
+    ) -> ConnectorResult<Written> {
+        let written = self.secured_send_data_request_with_header(
+            io_channel_id,
+            user_channel_id,
+            channel_id,
+            ironrdp_pdu::rdpsec::SEC_AUTODETECT_RSP,
+            response,
+            output,
+        )?;
+        Written::from_size(written)
+    }
+
     /// Reply to a connect-time Auto-Detect Request, securing the response when
     /// the Standard RDP Security cryptor is armed.
     fn respond_to_connect_time_autodetect(
@@ -1111,11 +1156,29 @@ impl ClientConnector {
     }
 }
 
+/// A copy of the connector configuration with the password (or smart-card PIN)
+/// removed. Used for sequences that outlive authentication.
+fn password_free_config(config: &Config) -> Config {
+    let mut sanitized = config.clone();
+    sanitized.credentials = match &config.credentials {
+        crate::Credentials::UsernamePassword { username, .. } => crate::Credentials::UsernamePassword {
+            username: username.clone(),
+            password: String::new(),
+        },
+        crate::Credentials::SmartCard { .. } => crate::Credentials::UsernamePassword {
+            username: String::new(),
+            password: String::new(),
+        },
+    };
+    sanitized.autologon = false;
+    sanitized
+}
 
 fn create_gcc_blocks<'a>(
     config: &Config,
     selected_protocol: nego::SecurityProtocol,
     static_channels: impl Iterator<Item = &'a StaticVirtualChannel>,
+    cluster_data: Option<&gcc::ClientClusterData>,
 ) -> ConnectorResult<gcc::ClientGccBlocks> {
     use ironrdp_pdu::gcc::{
         ClientCoreData, ClientCoreOptionalData, ClientEarlyCapabilityFlags, ClientGccBlocks, ClientNetworkData,
@@ -1224,8 +1287,7 @@ fn create_gcc_blocks<'a>(
         } else {
             Some(ClientNetworkData { channels })
         },
-        // TODO(#139): support for Some(ClientClusterData { flags: RedirectionFlags::REDIRECTION_SUPPORTED, redirection_version: RedirectionVersion::V4, redirected_session_id: 0, }),
-        cluster: None,
+        cluster: cluster_data.cloned(),
         monitor: None,
         // Request the MCS message channel, which carries network auto-detect
         // ([MS-RDPBCGR] 2.2.14) and the multitransport / heartbeat PDUs. The

@@ -88,6 +88,14 @@ impl Processor {
         self.share_id = share_id;
     }
 
+    /// Updates the MCS channel identifiers after a Deactivation-Reactivation
+    /// Sequence. They are normally invariant, but updating them keeps the
+    /// processor consistent with the freshly negotiated activation.
+    pub fn set_channel_ids(&mut self, user_channel_id: u16, io_channel_id: u16) {
+        self.user_channel_id = user_channel_id;
+        self.io_channel_id = io_channel_id;
+    }
+
     pub fn get_svc_processor<T: SvcProcessor + 'static>(&self) -> Option<&T> {
         self.static_channels
             .get_by_type::<T>()

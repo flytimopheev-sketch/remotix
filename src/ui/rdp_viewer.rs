@@ -61,10 +61,6 @@ enum ToRdp {
         y: u32,
         delta: i32,
     },
-    /// Синтетическая последовательность `Ctrl+Alt+Del`.
-    CtrlAltDel,
-    /// Запросить у сервера полную перерисовку экрана.
-    Refresh,
     /// Локальный текст, который нужно объявить удалённой стороне.
     ClipboardText(String),
 }
@@ -261,7 +257,9 @@ impl RdpViewer {
         let remote_size = Rc::new(Cell::new((0u32, 0u32)));
 
         // Режим масштаба удалённого экрана: вписать / 1:1 / растянуть.
-        let scale_mode = Rc::new(Cell::new(crate::rdp_screen::ScaleMode::default()));
+        // Масштаб всегда «вписать»: кнопка переключения убрана из оверлея,
+        // чтобы не загромождать удалённый рабочий стол.
+        let scale_mode = crate::rdp_screen::ScaleMode::default();
 
         // Последний полученный кадр.
         let frame: Rc<RefCell<Option<cairo::ImageSurface>>> = Rc::new(RefCell::new(None));
@@ -386,111 +384,32 @@ impl RdpViewer {
             area.connect_destroy(move |_| cancelled.store(true, Ordering::Relaxed));
         }
 
-        // Панель управления сессией.
-        let cad = Button::with_label("Ctrl+Alt+Del");
-        cad.set_tooltip_text(Some("Отправить в удалённую сессию Ctrl+Alt+Del"));
-
-        let quality = Label::new(Some("Подключение…"));
+        // Компактный индикатор в левом верхнем углу: только скорость
+        // соединения и кадры в секунду, мелким шрифтом. Никаких кнопок
+        // масштаба, журнала и Ctrl+Alt+Del поверх удалённого рабочего стола.
+        let quality = Label::new(Some("0 кбит/с · 0 кадр/с"));
         quality.add_css_class("remotix-rdp-quality");
         quality.add_css_class("remotix-rdp-quality-warn");
-        quality.set_tooltip_text(Some(
-            "Качество RDP: протокол безопасности, отклик на ввод, кадры/с и ошибки декодирования",
-        ));
+        quality.set_tooltip_text(Some("Скорость RDP-соединения и кадры в секунду"));
         quality.set_ellipsize(pango::EllipsizeMode::End);
-        quality.set_max_width_chars(56);
-
-        let log_btn = Button::with_label("Лог");
-        log_btn.set_tooltip_text(Some(
-            "Открыть диагностический журнал RDP (без паролей и содержимого буфера)",
-        ));
-        {
-            let hint = hint.clone();
-            log_btn.connect_clicked(move |_| match crate::logging::ensure_rdp_log_file() {
-                Ok(path) => {
-                    crate::logging::rdp_info("диагностический журнал RDP открыт из просмотрщика");
-                    let uri = gio::File::for_path(&path).uri();
-                    if let Err(e) =
-                        gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
-                    {
-                        crate::logging::rdp_warn(&format!("не удалось открыть журнал RDP: {e}"));
-                        hint.set_text(&format!(
-                            "Не удалось открыть журнал RDP: {e}\n{}",
-                            path.display()
-                        ));
-                        hint.set_visible(true);
-                    }
-                }
-                Err(e) => {
-                    crate::logging::rdp_warn(&format!("не удалось создать журнал RDP: {e}"));
-                    hint.set_text(&format!("Не удалось создать журнал RDP: {e}"));
-                    hint.set_visible(true);
-                }
-            });
-        }
-
-        let panel = GtkBox::new(gtk4::Orientation::Horizontal, 8);
-        panel.set_halign(gtk4::Align::End);
-        panel.set_valign(gtk4::Align::Start);
-        panel.set_margin_top(10);
-        panel.set_margin_end(10);
-        // Полупрозрачная «пилюля» поверх удалённого экрана: кнопки видны
-        // и на светлом, и на тёмном рабочем столе.
-        panel.add_css_class("remotix-rdp-toolbar");
-        let scale_btn = Button::with_label(scale_mode.get().label());
-        scale_btn.set_tooltip_text(Some("Масштаб экрана: вписать / 1:1 / растянуть"));
-        {
-            let mode = scale_mode.clone();
-            let area_sc = area.downgrade();
-            let btn = scale_btn.clone();
-            scale_btn.connect_clicked(move |_| {
-                let next = mode.get().next();
-                mode.set(next);
-                btn.set_label(next.label());
-                if let Some(area) = area_sc.upgrade() {
-                    area.queue_draw();
-                }
-            });
-        }
-
-        let refresh_btn = Button::with_label("⟳");
-        refresh_btn.set_tooltip_text(Some(
-            "Перерисовать экран. Если после подключения виден только чёрный фон, \
-             нажмите эту кнопку: сервер заново пришлёт содержимое рабочего стола.",
-        ));
-        {
-            let tx = tx_rdp.clone();
-            refresh_btn.connect_clicked(move |_| {
-                let _ = tx.send(ToRdp::Refresh);
-            });
-        }
-
-        let fs_btn = Button::with_label("⛶");
-        fs_btn.set_tooltip_text(Some(
-            "Полный экран: F11 или Ctrl+Alt+Enter. Повторное нажатие возвращает окно.",
-        ));
-
-        panel.append(&quality);
-        panel.append(&scale_btn);
-        panel.append(&refresh_btn);
-        panel.append(&log_btn);
-        panel.append(&fs_btn);
-        panel.append(&cad);
+        quality.set_max_width_chars(40);
+        quality.set_halign(gtk4::Align::Start);
+        quality.set_valign(gtk4::Align::Start);
+        quality.set_margin_start(8);
+        quality.set_margin_top(8);
+        quality.set_visible(false);
 
         let overlay = Overlay::new();
         overlay.set_child(Some(&area));
         overlay.add_overlay(&spinner);
         overlay.add_overlay(&hint_box);
-        overlay.add_overlay(&panel);
+        overlay.add_overlay(&quality);
         root.append(&overlay);
 
         let fullscreen = FullscreenView::new(&root, &overlay, &area);
-        {
-            let fullscreen = fullscreen.clone();
-            fs_btn.connect_clicked(move |_| fullscreen.toggle());
-        }
 
-        // F11 и Ctrl+Alt+Enter ловим на Overlay: фокус может быть на кнопке
-        // панели, а не на DrawingArea. Overlay переносится в отдельное
+        // F11 и Ctrl+Alt+Enter ловим на Overlay: фокус может быть не на
+        // DrawingArea. Overlay переносится в отдельное
         // полноэкранное окно вместе с контроллером, поэтому комбинация
         // работает и там, и на вкладке. Повторные press-события при
         // удержании клавиши не должны дёргать полноэкранный режим.
@@ -560,7 +479,7 @@ impl RdpViewer {
         {
             let frame = frame.clone();
             let remote_size = remote_size.clone();
-            let mode = scale_mode.clone();
+            let mode = scale_mode;
             area.set_draw_func(move |area, cr, _width, _height| {
                 let surface = match frame.borrow().as_ref() {
                     Some(s) => s.clone(),
@@ -575,21 +494,14 @@ impl RdpViewer {
                 if w <= 0.0 || h <= 0.0 {
                     return;
                 }
-                // Геометрия зависит от выбранного режима масштаба.
-                let g = crate::rdp_screen::geometry(rw, rh, w, h, mode.get());
+                // Экран всегда вписывается в окно с сохранением пропорций.
+                let g = crate::rdp_screen::geometry(rw, rh, w, h, mode);
                 let _ = cr.save();
                 cr.translate(g.off_x, g.off_y);
                 cr.scale(g.scale_x, g.scale_y);
                 let _ = cr.set_source_surface(&surface, 0.0, 0.0);
                 let _ = cr.paint();
                 let _ = cr.restore();
-            });
-        }
-
-        {
-            let tx = tx_rdp.clone();
-            cad.connect_clicked(move |_| {
-                let _ = tx.send(ToRdp::CtrlAltDel);
             });
         }
 
@@ -658,17 +570,6 @@ impl RdpViewer {
                                         } => conn.send_mouse(x, y, buttons, event),
                                         ToRdp::Wheel { x, y, delta } => {
                                             conn.send_wheel(x, y, delta)
-                                        }
-                                        ToRdp::CtrlAltDel => conn.send_ctrl_alt_del(),
-                                        ToRdp::Refresh => {
-                                            if let Err(e) = conn.request_full_refresh() {
-                                                crate::logging::rdp_warn(&format!(
-                                                    "RDP: не удалось запросить перерисовку: {e}"
-                                                ));
-                                            } else {
-                                                last_frame_at = Instant::now();
-                                                refresh_count = 0;
-                                            }
                                         }
                                         ToRdp::ClipboardText(text) => conn.set_clipboard(&text),
                                     }
@@ -752,16 +653,10 @@ impl RdpViewer {
                                 .unwrap_or_else(|| "—".to_string());
                             let kbps =
                                 ((q.bytes_received.saturating_sub(bytes_mark)) * 8 / 1000) as u32;
-                            // «к/с» в старой строке читалось как килобайты в
-                            // секунду и сбивало с толку: на статичном рабочем
-                            // столе всегда 0. Пишем явно «кадр/с».
-                            let summary = format!(
-                                "{} · {} · {} кадр/с · ошибки {}",
-                                q.security.label(),
-                                latency,
-                                frames_since,
-                                errors_since
-                            );
+                            // В оверлее показываем только скорость соединения
+                            // и кадры в секунду; остальные метрики остаются в
+                            // подробной подсказке.
+                            let summary = format_quality_summary(kbps, frames_since);
                             let tooltip = format!(
                             "Безопасность: {}\nОтклик на ввод: {}\nКадров в секунду: {}\nТрафик: {} кбит/с\nОшибки декодирования за секунду: {} (всего {})",
                             q.security.label(),
@@ -941,7 +836,8 @@ impl RdpViewer {
                                     no_frame_warned = false;
                                     spinner.set_spinning(false);
                                     cert_btn.set_visible(false);
-                                    quality.set_text("Ожидание данных…");
+                                    quality.set_text(&format_quality_summary(0, 0));
+                                    quality.set_visible(true);
                                     // После подключения сразу отдаём фокус
                                     // экрану, чтобы клавиатура работала без
                                     // обязательного первого клика.
@@ -954,7 +850,7 @@ impl RdpViewer {
                                 SessionState::Failed(e) => {
                                     spinner.set_spinning(false);
                                     spinner.set_visible(false);
-                                    quality.set_text("—");
+                                    quality.set_visible(false);
                                     connected_at = None;
                                     let cert_problem =
                                         !cert_trusted && looks_like_certificate_error(e);
@@ -970,7 +866,7 @@ impl RdpViewer {
                                 SessionState::Closed => {
                                     spinner.set_spinning(false);
                                     spinner.set_visible(false);
-                                    quality.set_text("—");
+                                    quality.set_visible(false);
                                     connected_at = None;
                                     cert_btn.set_visible(false);
                                     hint.set_text("Сессия завершена: сервер закрыл соединение.");
@@ -992,10 +888,9 @@ impl RdpViewer {
                             no_frame_warned = true;
                             spinner.set_spinning(false);
                             spinner.set_visible(false);
-                            quality.set_text("Нет кадров");
                             hint.set_text(
                                 "Соединение установлено, но сервер не прислал изображение.\n\
-                                 Нажмите «⟳» на панели или измените размер окна. \
+                                 Попробуйте изменить размер окна или переподключиться. \
                                  Если экран остаётся чёрным, проверьте, что на сервере \
                                  запущен рабочий стол (а не только вход в систему).",
                             );
@@ -1065,7 +960,7 @@ impl RdpViewer {
             let remote_size = remote_size.clone();
             let pressed = pressed.clone();
             let pointer = pointer.clone();
-            let mode = scale_mode.clone();
+            let mode = scale_mode;
             let controller = gtk4::EventControllerMotion::new();
             controller.connect_motion(move |_, x, y| {
                 pointer.set((x, y));
@@ -1076,7 +971,7 @@ impl RdpViewer {
                 let Some(area_ref) = area_ref.upgrade() else {
                     return;
                 };
-                let (rx, ry) = map_coordinates(&area_ref, x, y, rw, rh, mode.get());
+                let (rx, ry) = map_coordinates(&area_ref, x, y, rw, rh, mode);
                 // Движение с зажатой кнопкой — это drag: маска кнопок должна
                 // оставаться в событии, иначе сервер не тянет окно/выделение.
                 let _ = tx.send(ToRdp::Mouse {
@@ -1095,7 +990,7 @@ impl RdpViewer {
             let remote_size = remote_size.clone();
             let pressed = pressed.clone();
             let pointer = pointer.clone();
-            let mode = scale_mode.clone();
+            let mode = scale_mode;
             let controller = gtk4::GestureClick::new();
             controller.set_button(0); // любая кнопка мыши
             let tx_release = tx.clone();
@@ -1119,7 +1014,7 @@ impl RdpViewer {
                 if rw == 0 || rh == 0 {
                     return;
                 }
-                let (rx, ry) = map_coordinates(&area_ref, x, y, rw, rh, mode.get());
+                let (rx, ry) = map_coordinates(&area_ref, x, y, rw, rh, mode);
                 pressed.set(pressed.get() | bit);
                 let _ = tx.send(ToRdp::Mouse {
                     x: rx,
@@ -1128,7 +1023,7 @@ impl RdpViewer {
                     event: MouseEvent::ButtonDown,
                 });
             });
-            let mode_release = scale_mode.clone();
+            let mode_release = scale_mode;
             controller.connect_released(move |gesture, _n_press, x, y| {
                 let Some(bit) = gdk_button_bit(gesture.current_button()) else {
                     return;
@@ -1140,7 +1035,7 @@ impl RdpViewer {
                 let Some(area_release) = area_release.upgrade() else {
                     return;
                 };
-                let (rx, ry) = map_coordinates(&area_release, x, y, rw, rh, mode_release.get());
+                let (rx, ry) = map_coordinates(&area_release, x, y, rw, rh, mode_release);
                 // В событии отпускания кнопка должна остаться в маске, но без
                 // DOWN — именно так RDP понимает button-up.
                 let released = pressed_release.get() | bit;
@@ -1160,7 +1055,7 @@ impl RdpViewer {
             let area_ref = area.downgrade();
             let remote_size = remote_size.clone();
             let pointer = pointer.clone();
-            let mode = scale_mode.clone();
+            let mode = scale_mode;
             let controller = gtk4::EventControllerScroll::new(
                 gtk4::EventControllerScrollFlags::VERTICAL
                     | gtk4::EventControllerScrollFlags::DISCRETE,
@@ -1183,7 +1078,7 @@ impl RdpViewer {
                 let Some(area_ref) = area_ref.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
-                let (rx, ry) = map_coordinates(&area_ref, px, py, rw, rh, mode.get());
+                let (rx, ry) = map_coordinates(&area_ref, px, py, rw, rh, mode);
                 let _ = tx.send(ToRdp::Wheel {
                     x: rx,
                     y: ry,
@@ -1431,9 +1326,37 @@ fn scancode_for(key: gdk::Key) -> Option<(u8, bool)> {
     Some((code, extended))
 }
 
+/// Скорость соединения для компактного оверлея RDP.
+fn format_connection_speed(kbps: u32) -> String {
+    if kbps >= 1000 {
+        format!("{:.1} Мбит/с", f64::from(kbps) / 1000.0).replace('.', ",")
+    } else {
+        format!("{kbps} кбит/с")
+    }
+}
+
+/// Короткая строка оверлея: только скорость соединения и кадры в секунду.
+fn format_quality_summary(kbps: u32, frames_per_second: u32) -> String {
+    format!(
+        "{} · {} кадр/с",
+        format_connection_speed(kbps),
+        frames_per_second
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rdp_overlay_shows_only_speed_and_fps() {
+        assert_eq!(format_connection_speed(0), "0 кбит/с");
+        assert_eq!(format_connection_speed(999), "999 кбит/с");
+        assert_eq!(format_connection_speed(1000), "1,0 Мбит/с");
+        assert_eq!(format_connection_speed(12_340), "12,3 Мбит/с");
+        assert_eq!(format_quality_summary(0, 0), "0 кбит/с · 0 кадр/с");
+        assert_eq!(format_quality_summary(2_400, 27), "2,4 Мбит/с · 27 кадр/с");
+    }
 
     #[test]
     fn gdk_buttons_map_to_rdp_masks() {
@@ -1546,9 +1469,11 @@ mod tests {
             profile.rdp_options.height = 0;
         }
 
+        crate::ui::theme::install();
         let window = gtk4::Window::new();
         window.set_title(Some("remotix-live-rdp"));
         window.set_default_size(1000, 700);
+        crate::ui::theme::apply(crate::ui::theme::DEFAULT_THEME, &window);
         let on_state: Rc<dyn Fn(SessionState)> = Rc::new(|_| {});
         let on_trust: Rc<dyn Fn(Profile)> = Rc::new(|_| {});
         let viewer = RdpViewer::new(profile, on_state, on_trust);

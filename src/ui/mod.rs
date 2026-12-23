@@ -1,6 +1,7 @@
 pub mod connection_dialog;
 pub mod history_tab;
 pub mod host_key;
+pub mod logo;
 pub mod main_window;
 pub mod master_password;
 pub mod palette;

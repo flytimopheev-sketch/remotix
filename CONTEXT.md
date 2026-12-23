@@ -10,9 +10,9 @@
 ## Проект
 - github.com/flytimopheev-sketch/remotix (MIT, ветка main).
 - Клиент удалённого доступа для РЕД ОС: SSH, RDP, SFTP, VNC. Rust + GTK4, офлайн.
-- Последний опубликованный релиз: **v1.12.1** (11.12.2026, коммит
-  `57af36cf`), RPM прикреплены к GitHub Release; CI — success. Отозванный
-  v1.12.0 помечен как pre-release. Готовится **v1.13.0** (17.12.2026).
+- Последний опубликованный релиз: **v1.13.0** (17.12.2026, коммит
+  `c6a51fb6`), RPM прикреплены к GitHub Release; CI — success. Готовится
+  **v1.14.0** (23.12.2026).
 - В 1.10.0 вошли: `d4bbe314` (RDP-мышь/RC4-подсказка/автологин, SFTP-вход),
   `e8352519` (импорт `~/.ssh/config`: ProxyJump, keepalive, forwards; поля
   профиля), `3dbe28b3` (переадресация L/R/D + SOCKS5, автопереподключение,
@@ -37,8 +37,14 @@
   в MyXterm, оптимизация задержек RDP до Windows-хостов и редизайн интерфейса
   в духе MyXterm и Quasar (тема «Графит (тёмная)» по умолчанию). MSRV поднят
   до Rust 1.94 из-за нового стека IronRDP EGFX; `vendor.tar.zst` пересобран.
-  Локальные fmt/clippy/тесты и визуальная проверка Xvfb пройдены; тег
-  `v1.13.0` и GitHub Release — после зелёного CI.
+  Тег `v1.13.0` и GitHub Release опубликованы, CI зелёный.
+- **v1.14.0** (23.12.2026) — follow-up после 1.13.0: надёжность RDP к РЕД ОС
+  (Server Redirection + RDSTLS после NLA, Deactivation–Reactivation,
+  перехват служебных PDU лицензирования и AutoDetect), новый векторный логотип,
+  чистая шапка без кнопки «Новый профиль» и поиска, компактный RDP-индикатор
+  только со скоростью и кадрами/с, удаление панели и `Ctrl+Alt+Del`.
+  Локальные fmt/clippy/тесты, cargo deny, live-smoke xrdp и проверка
+  скриншотов пройдены; тег `v1.14.0` и GitHub Release — после зелёного CI.
 
 ## Стек
 - Rust 1.94+ + gtk4-rs (`v4_4`, совместимость с GTK 4.4/EL9 4.6); рендер cairo
@@ -52,6 +58,13 @@
   `ironrdp-core-new = { package = "ironrdp-core", version = "=0.3.1" }`.
   Новый стек сосуществует со старым через адаптер DVC в
   `src/protocols/rdp/gfx.rs`; именно эти крейты требуют Rust 1.94.
+- RDP handover/реактивация (1.14.0): прямые зависимости
+  `ironrdp-pdu-new = { package = "ironrdp-pdu", version = "=0.11.1", features = ["std"] }`
+  (ServerRedirectionPdu, connect-time AutoDetect, версионный Share Control) и
+  `sha2 0.11` (SHA-256 сертификата цели). Оба крейта уже входили в `vendor/`
+  и `vendor.tar.zst` транзитивно — офлайн-архив не пересобирался.
+  `third_party/ironrdp-connector`, `third_party/ironrdp-session` пропатчены
+  под передачу сеанса и неблокирующую реактивацию.
 - SSH: libssh2 (crate `ssh2`); SFTP — подсистема SFTP; для root-режима —
   минимальный SFTP v3 клиент поверх exec-канала `sudo`/`su` + OpenSSH
   `sftp-server` (src/ui/sftp_root.rs). Терминал VTE (динамически) или TextView.
@@ -76,6 +89,19 @@
   - write_input_frame → secure_outgoing_frame → queue_input → flush_outgoing.
   - flush_outgoing пишет в нижележащий поток (Framed не реализует io::Write),
     WouldBlock — не ошибка, остаток уходит на следующем шаге.
+  - finalize_connection (1.14.0) — блокирующее завершение подключения:
+    для TLS/NLA и handover перехватывает служебные PDU лицензирования
+    (connect-time AutoDetect, Server Redirection, Deactivate All, Set Error
+    Info, heartbeat), отвечает AutoDetectResponder (RTT + bandwidth Stop) и
+    возвращает Redirect для цепочки передачи; legacy RC4 идёт без перехвата.
+  - src/protocols/rdp/redirect.rs — разбор ServerRedirection (обычный и
+    версионный Share Control 0x001A), Client Handover после NLA (не более
+    MAX_HANDOVERS=2, только same-computer), RDSTLS с одноразовыми кредами и
+    routing token, ClientClusterData, PinnedCertificateVerifier (SHA-256 цели
+    из PDU), password-free activation factory.
+  - start_reactivation/run_reactivation — неблокирующая Deactivation–
+    Reactivation через ConnectionActivationSequence, FastPath encrypt/decrypt,
+    ActiveStage::reactivate, пересоздание DecodedImage и полный refresh.
 - src/protocols/rdp/gfx.rs — адаптер `ironrdp-egfx 0.5.1` (`GraphicsPipelineClient`,
   DVC 0.10) к старому `DrdynvcClient` (DVC 0.8): EgfxListener/EgfxAdapter,
   RawDvcMessage, capabilities V10.7–V10.2/V10/V8.1/V8 с AVC_DISABLED и
@@ -87,7 +113,9 @@
   блит с сохранением программного курсора, `require_bitmap_data_size` из
   ironrdp-session 0.13.
 - third_party/ironrdp-connector/src/connection.rs — `create_gcc_blocks` всегда
-  выставляет `SUPPORT_DYN_VC_GFX_PROTOCOL`.
+  выставляет `SUPPORT_DYN_VC_GFX_PROTOCOL`; с 1.14.0 `with_cluster_data`
+  (ClientClusterData), `activation_factory` с `password_free_config`,
+  `encode_autodetect_response`, обработка AutoDetect в ConnectTimeAutoDetection.
 - src/ui/theme.rs — общий BASE_STYLE + генератор тёмных палитр
   (DARK_TEMPLATE/DARK_PALETTES: graphite/cosmic/ocean/carbon), светлая тема
   наследует системные цвета; `DEFAULT_THEME = "graphite"`, старая тема `dark`
@@ -99,16 +127,20 @@
   current_button() для правой кнопки и двойного клика; map_coordinates;
   worker шлёт копию кадра только при take_image_dirty() (без полного memcmp и
   лишних копий), спит 1 мс только в простое без PDU/ввода; UI-таймер 4 мс
-  забирает пачку событий и склеивает последовательные Frame до последнего;
-  оверлей использует классы remotix-rdp-spinner/remotix-rdp-hint.
-  FullscreenView: Overlay переносится в отдельное окно и возвращается на
-  вкладку, ссылки на виджеты слабые, сильные окна — в thread-local реестре.
+  забирает пачку событий и склеивает последовательные Frame до последнего.
+  С 1.14.0 панель управления удалена: поверх экрана только компактный
+  индикатор слева сверху (`remotix-rdp-quality*`) со скоростью и кадрами/с,
+  подробности в tooltip, скрывается при обрыве. FullscreenView: Overlay
+  переносится в отдельное окно и возвращается на вкладку, ссылки на виджеты
+  слабые, сильные окна — в thread-local реестре.
+- src/ui/logo.rs — векторный логотип Cairo для шапки; resources/icons/remotix.svg
+  повторяет его форму и цвета для ярлыка/рабочего стола.
 - src/ui/main_window.rs — on_trust_certificate: кнопка доверия сохраняет
   `ignore_certificate` в профиль, закрывает упавшую вкладку и переподключается.
-  Редизайн: фирменная шапка (знак R, название, версия), пустой title-widget
-  против дубля заголовка, сайдбар с quick-connect, фильтром и счётчиком,
-  карточки профилей с цветной полосой и вложенностью на уровне карточки,
-  приветственная карточка, статусбар с подсказками справа.
+  С 1.14.0 шапка: логотип Cairo, название, версия, справа только меню; кнопка
+  «Новый профиль» и поиск из шапки убраны. Поиск (Ctrl+F) — над списком
+  профилей; создание — «Создать профиль» в приветственной карточке или Ctrl+N.
+  Сайдбар: quick-connect, фильтр/теги, счётчики, карточки профилей; статусбар.
 - src/rdp_screen.rs — ScaleMode (Fit/OneToOne/Stretch), geometry(), map_point().
 - src/protocols/ssh.rs — SshConnection: TCP → kex → auth (agent/ключ/пароль),
   known_hosts, бастион, keepalive.
@@ -127,11 +159,14 @@
   прогресс с throttling, уникальные имена копий, Backend::{Sftp,Root}.
 - src/ui/sftp_root.rs — минимальный SFTP v3 поверх sudo/su; with_handle
   закрывает дескрипторы даже при ошибке передачи.
-- third_party/ironrdp-session/src/active_stage.rs:
-  - process_fastpath_input(image, events) — кодирует ввод И рисует курсор вimage.
+- third_party/ironrdp-session/src/active_stage.rs и fast_path.rs:
+  - process_fastpath_input(image, events) — кодирует ввод И рисует курсор в image.
   - secure_outgoing_frame: при security == None (TLS/NLA) — no-op.
   - ActiveStageOutput: ResponseFrame, GraphicsUpdate, PointerBitmap/Position/Hidden/Default,
     Terminate, DeactivateAll, MultitransportRequest, AutoDetect.
+  - С 1.14.0: публичные reactivate (сброс состояния, fast-path) и
+    encrypt/decrypt FastPath через текущий security; x224 mod реэкспортирует
+    нужные типы для реактивации.
 - DecodedImage::move_pointer / update_pointer — **pub(crate)**, из приложения
   напрямую недоступны; для EGFX добавлены публичные reset_preserving_pointer
   и apply_rgba32.
@@ -239,6 +274,43 @@
     GTK 4.4: только `v4_4`-API и CSS без `:focus-visible` (4.6+); фокус
     кнопок не рисуется на старте, поля и выпадающие списки подсвечиваются.
     Старый id `dark` автоматически падает на `THEMES[0]` — «Графит».
+26. **RDP handover/RDSTLS (1.14.0).** Передача сеанса следует только после
+    NLA: `ServerRedirectionPdu` обычного и версионного Share Control (`0x001A`)
+    разбирается `ironrdp-pdu 0.11.1`; первоначальное перенаправление до входа
+    (балансировка) отклоняется, во время лицензирования/передачи допускается
+    не более `MAX_HANDOVERS=2` и только same-computer. Повторное подключение
+    идёт на уже использованный peer без DNS, с `ClientClusterData`
+    (`REDIRECTION_SUPPORTED | REDIRECTED_SESSION_FIELD_VALID`, V4, session_id),
+    `ConnectionInitiationWaitConfirm { RDSTLS|SSL }` и заранее полученным
+    Connection Confirm; RDSTLS-обмен — без CredSSP, логин/пароль/домен и
+    routing token передаются только туда, секреты zeroize и не логируются.
+    `PinnedCertificateVerifier` принимает только точный SHA-256 сертификата
+    цели из PDU (проверка подписи handshake — crypto provider rustls). Фабрика
+    реактивации хранит конфиг без пароля (`password_free_config`).
+27. **Лицензирование RDP и AutoDetect (1.14.0).** `finalize_connection` —
+    собственный блокирующий цикл поверх `ClientConnector::step`: для TLS/NLA и
+    handover перехватывает stray PDU (connect-time AutoDetect, RTT/bandwidth
+    Stop, Deactivate All, Set Error Info, Server Redirection, heartbeat) до
+    передачи коннектору; `AutoDetectResponder` и
+    `ClientConnector::encode_autodetect_response` отвечают на RTT и Stop, для
+    legacy RC4 перехват выключен. `Set Error Info` показывается текстом,
+    Deactivate All запускает реактивацию, перенаправление — handover или
+    отказ. Это устраняет «сервер закрыл соединение» на xrdp/FreeRDP.
+28. **Реактивация RDP (1.14.0).** Неблокирующая:
+    `ConnectionActivationSequence::create()` из сохранённой factory
+    продвигается в `run()` по таймеру/готовности сокета; новые PDU
+    расшифровываются, исходящие FastPath шифруются текущим security, изображение
+    пересоздаётся под новый размер, `ActiveStage::reactivate` сбрасывает
+    счётчики, после активации запрашивается полный кадр. Не держит поток UI и
+    не теряет ввод/кадры, пришедшие между шагами.
+29. **Интерфейс 1.14.0.** Шапка: только логотип Cairo (`src/ui/logo.rs`),
+    название, версия и меню; кнопка «Новый профиль» и поиск из шапки удалены,
+    поиск (`Ctrl+F`) живёт над списком профилей. RDP-оверлей — одна маленькая
+    строка слева сверху: скорость (`кбит/с` < 1000, иначе `Мбит/с` с одним
+    знаком) · `кадр/с`; подробности в tooltip. Панель масштаба/журнала и
+    `Ctrl+Alt+Del` удалены целиком (UI, настройки, `RdpConnection`), экран
+    всегда Fit; полный экран — отдельное окно (`F11`/`Ctrl+Alt+Enter`),
+    автообновление полного кадра сохранено. GTK 4.4/CSS без 4.6-селекторов.
 
 ## CI (.github/workflows/build-rpm.yml)
 - Триггеры: push main, теги v*, workflow_dispatch (input publish_release).
@@ -353,6 +425,42 @@
   RDPDR/CLIPRDR инициализированы, затем сервер закрыл сессию (в контейнере
   нет рабочего sesman, как и в 1.12.1) — legacy fallback без EGFX не сломан.
 
+## Журнал 23.12.2026
+- Выпуск 1.14.0 (follow-up после 1.13.0):
+  - RDP: `src/protocols/rdp/redirect.rs` — Server Redirection (обычный и
+    версионный Share Control), Client Handover/RDSTLS после NLA (не более 2,
+    same-computer, pin SHA-256 сертификата цели), `finalize_connection` с
+    перехватом служебных PDU лицензирования, `AutoDetectResponder` и
+    `encode_autodetect_response`; legacy RC4 без перехвата. В connector
+    добавлены `with_cluster_data`, `activation_factory`/`password_free_config`;
+    в session — FastPath encrypt/decrypt и `ActiveStage::reactivate`.
+  - Реактивация Deactivate–Reactivate неблокирующая: сохранённая фабрика
+    активации, `ConnectionActivationSequence::create()` в `run()`,
+    пересоздание `DecodedImage`, полный refresh.
+  - Прямые зависимости `ironrdp-pdu-new` (0.11.1) и `sha2 0.11`; vendor/ и
+    vendor.tar.zst не менялись (уже входили транзитивно).
+  - UI: `src/ui/logo.rs` + обновлённый `resources/icons/remotix.svg`; шапка
+    без «Новый профиль» и поиска (поиск в сайдбаре, `Ctrl+F`); RDP-оверлей
+    только `скорость · кадр/с`; панель масштаба/журнала и `Ctrl+Alt+Del`
+    удалены из UI, настроек, RdpConnection и Settings; тесты оверлея.
+  - Документация: README, user-guide, CHANGELOG, metainfo, spec, CONTEXT;
+    `docs/screenshot.png` обновлён под новую шапку и версию.
+- Локальный quality gate (23.12.2026, после бампа версии):
+  `cargo fmt -- --check`, `cargo clippy --offline --locked --all-targets -- -D warnings`,
+  `cargo test --offline --locked` (прокси RDP на 3389 остановлен) — 392 unit
+  passed / 0 failed / 8 ignored; `rdp_bitmap_padding` 1/1; `rdpsec` 8/8;
+  `cargo deny check` — advisories/bans/licenses/sources ok (офлайн-предупреждения
+  про yanked-статусы ожидаемы).
+- Live-smoke под Xvfb (GTK 4.12): `live_main_window_header_smoke` — главное
+  окно v1.14.0 (1120×720): логотип, название, версия, меню справа; в шапке
+  нет «Новый профиль» и поиска, поиск над списком профилей; снимок сохранён в
+  `docs/screenshot.png`. `live_rdp_ui_smoke` (REMOTIX_TEST_IGNORE_CERT=1) —
+  TLS-подключение к xrdp 127.0.0.1:3389, экран 1024×768, RDPDR/CLIPRDR
+  инициализированы; поверх окна только компактный индикатор
+  `25,3 Мбит/с · 256 кадр/с`, панели нет. Рабочий стол чёрный: VNC-сессия
+  xrdp в контейнере без рабочего стола; handover/RDSTLS и реальный EGFX
+  требуют целевого стенда.
+
 ## Статус задач
 - [x] 1.9.1: убран TS_SECURITY_HEADER + строгий тест. CI зелёный, релиз опубликован.
 - [x] NLA pubKeyAuth (a0b2822cf): ключ берётся из сертификата сервера.
@@ -375,11 +483,21 @@
       (dirty-only кадры, 4 мс UI, объединение кадров), редизайн в духе MyXterm
       и Quasar («Графит (тёмная)» по умолчанию), MSRV 1.94, vendor.tar.zst.
       Локальные fmt/clippy/тесты и визуальный QA пройдены; тег v1.13.0 и
-      GitHub Release — после зелёного CI.
+      GitHub Release опубликованы, CI зелёный.
+- [x] 1.14.0 (23.12.2026): RDP handover/RDSTLS после NLA, Deactivation–
+      Reactivation, перехват служебных PDU лицензирования и AutoDetect,
+      новый логотип/шапка без кнопки и поиска, компактный RDP-индикатор,
+      удаление панели и Ctrl+Alt+Del. Тег v1.14.0 и GitHub Release — после
+      зелёного CI.
 - [ ] Живая проверка RDP на Windows Server: EGFX-поток, лаги, правая
       кнопка/двойной клик, доменный администратор, RDPDR-диск и печать.
       В среде агента Windows-хоста и РЕД ОС нет; протокол покрыт
       юнит-тестами и legacy xrdp smoke.
+- [ ] Живая проверка на РЕД ОС / GNOME Remote Desktop: Server Redirection +
+      RDSTLS после NLA, смена разрешения (Deactivation–Reactivate), реальный
+      EGFX-поток и обработка xrdp/FreeRDP без обрыва. Покрыто юнит-тестами
+      (redirect.rs, AutoDetectResponder, PinnedCertificateVerifier) и
+      live-smoke xrdp только на этапе подключения/TLS.
 - [ ] Аппаратный курсор GTK (PointerBitmap через gdk::Cursor) — будущее
       улучшение; сейчас программный курсор обновляется в момент ввода.
 - [ ] 10.252.1.66:3389 — ECONNREFUSED: проблема хоста (xrdp не слушает/firewall).
@@ -458,6 +576,27 @@
 - Новые rdpdr/rdpsnd используют edition 2024 и заявляют rust-version 1.88;
   фактическая сборка проверена на Rust 1.99.1 (EL9 CI использует свой rustc).
 - FreeRDP по-прежнему не используется; RDP остаётся на IronRDP.
+
+## Ограничения 1.14.0
+- Реальных хостов РЕД ОС с GNOME Remote Desktop, Windows Server и xrdp с EGFX
+  в среде агента нет. Server Redirection/RDSTLS, Deactivation–Reactivate,
+  AutoDetect и PinnedCertificateVerifier проверены юнит-тестами; живой
+  xrdp-smoke подтверждает TLS-подключение, RDPDR/CLIPRDR и отображение
+  компактного оверлея, но VNC-сессия xrdp в контейнере без рабочего стола
+  показывает чёрный экран и не проверяет реальный графический поток/handover.
+- PinnedCertificateVerifier принимает только точный SHA-256 сертификата цели
+  из Server Redirection PDU; handshake-подпись проверяется crypto provider
+  rustls. Если целевой сервер предъявит другой сертификат (балансировщик,
+  перевыпуск), передача сеанса будет отклонена — это намеренная защита.
+- Перенаправление до завершения NLA не выполняется (защита от использования
+  клиента как участника балансировки); поддерживается только передача уже
+  аутентифицированной сессии на тот же компьютер, не более двух раз.
+- `vendor/` и `vendor.tar.zst` не пересобирались: `ironrdp-pdu 0.11.1` и
+  `sha2 0.11` уже входили в них транзитивно; изменились только прямые
+  зависимости в Cargo.toml/Cargo.lock.
+- GTK 4.4: API ограничены `gtk4/v4_4`, CSS без `:focus-visible` и других
+  селекторов 4.6+; визуальная проверка — GTK 4.12 в контейнере, EL9 CI
+  собирает на GTK 4.6. Проверки на реальном GTK 4.4 не было.
 
 ## Ограничения 1.13.0
 - Реальные хост РЕД ОС и Windows Server в среде агента отсутствуют. EGFX

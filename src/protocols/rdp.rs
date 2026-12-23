@@ -1,10 +1,11 @@
 mod cliprdr;
 mod gfx;
 mod rdpdr;
+mod redirect;
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -90,6 +91,23 @@ pub struct RdpQuality {
     pub decode_errors: u32,
     /// Всего байт полезной нагрузки PDU RDP.
     pub bytes_received: u64,
+}
+
+/// Слушатель DVC DisplayControl: на каждый DYNVC_CREATE_REQ создаёт свежий
+/// клиент. Канал нужен GNOME Remote Desktop / xrdp для подтверждения открытия;
+/// изменение разрешения из Remotix пока не запрашивается.
+struct DisplayControlListener;
+
+impl ironrdp_dvc::DvcChannelListener for DisplayControlListener {
+    fn channel_name(&self) -> &str {
+        ironrdp_displaycontrol::CHANNEL_NAME
+    }
+
+    fn create(&mut self, _channel_id: u32) -> Option<Box<dyn ironrdp_dvc::DvcProcessor>> {
+        Some(Box::new(
+            ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new())),
+        ))
+    }
 }
 
 /// Поток с префиксом — оборачивает TLS-стрим и сначала отдаёт leftover-байты,
@@ -544,6 +562,74 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
     }
 }
 
+/// Верификатор TLS для второго подключения после Server Redirection:
+/// принимает ровно один сертификат — тот, SHA-256 (DER) которого пришёл в PDU
+/// перенаправления. Цепочка и имя хоста не проверяются (сервер передаёт
+/// самоподписанный сертификат цели), но подпись рукопожатия проверяется
+/// криптографическим провайдером rustls.
+#[derive(Debug)]
+struct PinnedCertificateVerifier {
+    sha256: [u8; 32],
+    supported: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedCertificateVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if redirect::certificate_sha256(end_entity.as_ref()) == self.sha256 {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.supported.supported_schemes()
+    }
+}
+
+/// TLS-конфигурация с жёстко закреплённым сертификатом цели.
+fn pinned_tls_client_config(sha256: [u8; 32]) -> rustls::ClientConfig {
+    let provider = rustls::crypto::ring::default_provider();
+    let verifier = PinnedCertificateVerifier {
+        sha256,
+        supported: provider.signature_verification_algorithms,
+    };
+    let mut config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    config.key_log = Arc::new(rustls::KeyLogFile::new());
+    config.resumption = rustls::client::Resumption::disabled();
+    config
+}
+
 /// Создаёт TLS-конфигурацию для RDP и KDC-прокси.
 ///
 /// При `ignore_certificate = false` проверяет цепочку по системным корневым
@@ -636,6 +722,98 @@ fn pem_certificates(pem: &str) -> Vec<rustls::pki_types::CertificateDer<'static>
     certs
 }
 
+/// Состояние Deactivation-Reactivation Sequence, растянутой на несколько
+/// вызовов `run()`: сокет неблокирующий, и последовательность нельзя ждать
+/// целиком в одном вызове.
+struct Reactivation {
+    sequence: ironrdp_connector::connection_activation::ConnectionActivationSequence,
+}
+
+/// Ответы на connect-time Auto-Detect ([MS-RDPBCGR] 3.2.5.14), которые
+/// IronRDP 0.10 не обрабатывает вне message channel.
+#[derive(Default)]
+struct AutoDetectResponder {
+    started: Option<Instant>,
+    bytes: u32,
+}
+
+impl AutoDetectResponder {
+    fn answer(
+        &mut self,
+        request: ironrdp_pdu_new::rdp::autodetect::AutoDetectRequest,
+        now: Instant,
+    ) -> Option<ironrdp_pdu::rdp::autodetect::AutoDetectRspPdu> {
+        use ironrdp_pdu::rdp::autodetect::{
+            AutoDetectResponse as A, AutoDetectRspPdu, BW_RESULTS_CONNECT_TIME,
+            BW_START_CONNECT_TIME, BW_STOP_CONNECT_TIME,
+        };
+        use ironrdp_pdu_new::rdp::autodetect::AutoDetectRequest as Q;
+        match request {
+            Q::RttRequest {
+                sequence_number, ..
+            } => Some(AutoDetectRspPdu::new(A::RttResponse { sequence_number })),
+            Q::BandwidthMeasureStart { request_type, .. }
+                if request_type == BW_START_CONNECT_TIME =>
+            {
+                self.started = Some(now);
+                self.bytes = 0;
+                None
+            }
+            Q::BandwidthMeasurePayload { payload, .. } => {
+                if self.started.is_some() {
+                    let n = u32::try_from(payload.len())
+                        .unwrap_or(u32::MAX)
+                        .saturating_add(8);
+                    self.bytes = self.bytes.saturating_add(n);
+                }
+                None
+            }
+            Q::BandwidthMeasureStop {
+                sequence_number,
+                request_type,
+                ..
+            } if request_type == BW_STOP_CONNECT_TIME => {
+                let delta = self
+                    .started
+                    .take()
+                    .map(|t| u32::try_from(now.duration_since(t).as_millis()).unwrap_or(u32::MAX))
+                    .unwrap_or(0)
+                    .max(1);
+                Some(AutoDetectRspPdu::new(A::BandwidthMeasureResults {
+                    sequence_number,
+                    response_type: BW_RESULTS_CONNECT_TIME,
+                    time_delta_ms: delta,
+                    byte_count: std::mem::take(&mut self.bytes),
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Чем закончилась настраиваемая нами последовательность подключения.
+enum FinalizeOutcome {
+    Connected(Box<ironrdp_connector::ConnectionResult>),
+    Redirect(Box<ironrdp_pdu_new::rdp::server_redirection::ServerRedirectionPdu>),
+}
+
+/// Что делать после обработки ответов активной стадии.
+enum RunDisposition {
+    Continue,
+    Closed,
+    Deactivate,
+}
+
+/// Результат одной ноги переподключения после Server Redirection.
+enum HandoverLegOutcome {
+    Connected {
+        framed: RdpFramed,
+        gfx: GfxSession,
+        result: Box<ironrdp_connector::ConnectionResult>,
+    },
+    Redirect(Box<ironrdp_pdu_new::rdp::server_redirection::ServerRedirectionPdu>),
+}
+
 /// Подключение RDP через IronRDP (чистый Rust, без FreeRDP FFI).
 /// Использует ironrdp-blocking для синхронной работы в отдельном потоке GTK.
 /// Поддерживает NLA (CredSSP через `RdpNetworkClient`) и классический
@@ -686,6 +864,244 @@ pub struct RdpConnection {
     /// нарисованный библиотекой при отправке ввода мыши. UI должен забрать
     /// пиксели даже когда сервер молчит (`run()` вернул бы `Ok(false)`).
     image_dirty: bool,
+    /// Адрес, по которому установлено текущее TCP-соединение. Передача
+    /// (Server Redirection) переподключается только к нему, без повторного DNS.
+    peer_addr: Option<SocketAddr>,
+    /// Пройден ли CredSSP (NLA) на текущем соединении. Передача разрешена
+    /// только после NLA.
+    nla_active: bool,
+    /// Сколько передач уже выполнено (не более `redirect::MAX_HANDOVERS`).
+    handover_count: u8,
+    /// Фабрика последовательности активации для Deactivation-Reactivation
+    /// (например, после изменения размера через Display Control).
+    activation_factory:
+        Option<ironrdp_connector::connection_activation::ConnectionActivationFactory>,
+    /// Идущая последовательность реактивации; `Some` — `run()` продолжает её.
+    reactivation: Option<Reactivation>,
+}
+
+fn resolve_credssp_generator(
+    generator: &mut ironrdp_connector::credssp::CredsspProcessGenerator<'_>,
+    network_client: &mut impl ironrdp_connector::sspi::network_client::NetworkClient,
+) -> ironrdp_connector::ConnectorResult<ironrdp_connector::sspi::credssp::ClientState> {
+    use ironrdp_connector::sspi::generator::GeneratorState;
+
+    let mut state = generator.start();
+    loop {
+        match state {
+            GeneratorState::Suspended(request) => {
+                let response = network_client.send(&request).map_err(|e| {
+                    ironrdp_connector::ConnectorError::new(
+                        "network client send",
+                        ironrdp_connector::ConnectorErrorKind::Credssp(e),
+                    )
+                })?;
+                state = generator.resume(Ok(response));
+            }
+            GeneratorState::Completed(client_state) => {
+                return client_state.map_err(|e| {
+                    ironrdp_connector::ConnectorError::new(
+                        "CredSSP",
+                        ironrdp_connector::ConnectorErrorKind::Credssp(e),
+                    )
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perform_credssp_step<S: Read + Write>(
+    connector: &mut ironrdp_connector::ClientConnector,
+    framed: &mut ironrdp_blocking::Framed<S>,
+    network_client: &mut impl ironrdp_connector::sspi::network_client::NetworkClient,
+    buf: &mut ironrdp_pdu::WriteBuf,
+    server_name: ironrdp_connector::ServerName,
+    server_public_key: Vec<u8>,
+) -> ironrdp_connector::ConnectorResult<()> {
+    use ironrdp_connector::credssp::CredsspSequence;
+    use ironrdp_connector::ClientConnectorState;
+
+    let selected_protocol = match connector.state {
+        ClientConnectorState::Credssp {
+            selected_protocol, ..
+        } => selected_protocol,
+        _ => {
+            return Err(ironrdp_connector::general_err!(
+                "invalid connector state for CredSSP sequence"
+            ));
+        }
+    };
+
+    let (mut sequence, mut ts_request) = CredsspSequence::init(
+        connector.config.credentials.clone(),
+        connector.config.domain.as_deref(),
+        selected_protocol,
+        server_name,
+        server_public_key,
+        None,
+    )?;
+
+    loop {
+        let client_state = {
+            let mut generator = sequence.process_ts_request(ts_request);
+            resolve_credssp_generator(&mut generator, network_client)?
+        };
+
+        buf.clear();
+        let written = sequence.handle_process_result(client_state, buf)?;
+        if written.size().is_some() {
+            framed
+                .write_all(buf.filled())
+                .map_err(|e| ironrdp_connector::custom_err!("write all", e))?;
+        }
+
+        let Some(next_pdu_hint) = sequence.next_pdu_hint() else {
+            break;
+        };
+        let pdu = framed
+            .read_by_hint(next_pdu_hint)
+            .map_err(|e| ironrdp_connector::custom_err!("read frame by hint", e))?;
+        if let Some(next_request) = sequence.decode_server_message(&pdu)? {
+            ts_request = next_request;
+        } else {
+            break;
+        }
+    }
+
+    connector.mark_credssp_as_done();
+    Ok(())
+}
+
+/// Завершает последовательность подключения IronRDP 0.10, перехватывая
+/// неожиданные PDU на этапе лицензирования (Server Redirection, Set Error Info,
+/// AutoDetect вне message channel, heartbeat), которые старый коннектор не умеет
+/// разбирать. Для NLA/TLS входящие кадры не зашифрованы; для legacy RC4
+/// перехват отключён, потому что кадры зашифрованы.
+#[allow(clippy::too_many_arguments)]
+fn finalize_connection<S: Read + Write>(
+    mut connector: ironrdp_connector::ClientConnector,
+    framed: &mut ironrdp_blocking::Framed<S>,
+    network_client: &mut impl ironrdp_connector::sspi::network_client::NetworkClient,
+    server_name: ironrdp_connector::ServerName,
+    server_public_key: Vec<u8>,
+    intercept_strays: bool,
+    allow_redirect: bool,
+) -> Result<FinalizeOutcome, String> {
+    use ironrdp_connector::{ClientConnectorState, Sequence as _};
+
+    let mut buf = ironrdp_pdu::WriteBuf::new();
+    if connector.should_perform_credssp() {
+        perform_credssp_step(
+            &mut connector,
+            framed,
+            network_client,
+            &mut buf,
+            server_name,
+            server_public_key,
+        )
+        .map_err(|e| describe_error(&e))?;
+    }
+
+    let mut autodetect = AutoDetectResponder::default();
+    loop {
+        buf.clear();
+        let written = if let Some(hint) = connector.next_pdu_hint() {
+            let pdu = framed
+                .read_by_hint(hint)
+                .map_err(|e| format!("ошибка чтения PDU: {e}"))?;
+
+            let (io_channel_id, user_channel_id, licensing) = match &connector.state {
+                ClientConnectorState::ConnectTimeAutoDetection {
+                    io_channel_id,
+                    user_channel_id,
+                } => (Some(*io_channel_id), Some(*user_channel_id), true),
+                ClientConnectorState::LicensingExchange {
+                    io_channel_id,
+                    user_channel_id,
+                    ..
+                } => (Some(*io_channel_id), Some(*user_channel_id), true),
+                _ => (None, None, false),
+            };
+
+            if intercept_strays && licensing {
+                match redirect::stray_during_licensing(&pdu) {
+                    redirect::Stray::Licensing => {}
+                    redirect::Stray::Redirect(redirection) => {
+                        if allow_redirect {
+                            return Ok(FinalizeOutcome::Redirect(redirection));
+                        }
+                        return Err(
+                            "сервер предложил перенаправить сеанс на этапе первоначального \
+                             подключения; автоматическое перенаправление в этом случае не \
+                             выполняется"
+                                .to_string(),
+                        );
+                    }
+                    redirect::Stray::DeactivateAll => {
+                        return Err("сервер завершил сеанс на этапе настройки подключения \
+                             (Deactivate All)"
+                            .to_string());
+                    }
+                    redirect::Stray::AutoDetect { channel, request } => {
+                        if let Some(reply) = autodetect.answer(request, Instant::now()) {
+                            if let (Some(io), Some(user)) = (io_channel_id, user_channel_id) {
+                                let mut reply_buf = ironrdp_pdu::WriteBuf::new();
+                                let written = connector
+                                    .encode_autodetect_response(
+                                        io,
+                                        user,
+                                        channel,
+                                        &reply,
+                                        &mut reply_buf,
+                                    )
+                                    .map_err(|e| describe_error(&e))?;
+                                if written.size().is_some() {
+                                    framed.write_all(reply_buf.filled()).map_err(|e| {
+                                        format!("ошибка отправки ответа AutoDetect: {e}")
+                                    })?;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    redirect::Stray::Heartbeat => continue,
+                    redirect::Stray::ErrorInfo(None) => continue,
+                    redirect::Stray::ErrorInfo(Some(text)) => {
+                        return Err(format!(
+                            "сервер сообщил об ошибке на этапе лицензирования: {text}"
+                        ));
+                    }
+                    redirect::Stray::Other(head) => {
+                        return Err(format!(
+                            "сервер прислал неожиданный PDU на этапе лицензирования: {head}"
+                        ));
+                    }
+                }
+            }
+
+            connector
+                .step(&pdu, &mut buf)
+                .map_err(|e| describe_error(&e))?
+        } else {
+            connector
+                .step_no_input(&mut buf)
+                .map_err(|e| describe_error(&e))?
+        };
+
+        if written.size().is_some() {
+            framed
+                .write_all(buf.filled())
+                .map_err(|e| format!("ошибка отправки PDU: {e}"))?;
+        }
+
+        if matches!(connector.state, ClientConnectorState::Connected { .. }) {
+            let state = std::mem::take(&mut connector.state);
+            if let ClientConnectorState::Connected { result } = state {
+                return Ok(FinalizeOutcome::Connected(Box::new(result)));
+            }
+        }
+    }
 }
 
 impl RdpConnection {
@@ -709,6 +1125,11 @@ impl RdpConnection {
             frame_errors: 0,
             clipboard_events: VecDeque::new(),
             image_dirty: false,
+            peer_addr: None,
+            nla_active: false,
+            handover_count: 0,
+            activation_factory: None,
+            reactivation: None,
         }
     }
 
@@ -716,6 +1137,8 @@ impl RdpConnection {
     /// буфер декодированного изображения рабочего стола.
     pub fn setup_active_stage(&mut self, connection_result: ironrdp_connector::ConnectionResult) {
         let desktop_size = connection_result.desktop_size;
+        self.activation_factory = Some(connection_result.activation_factory.clone());
+        self.reactivation = None;
         // BgrA32 = байтовый порядок BGRA, совместимый с cairo ARgb32
         // (на little-endian): просмотрщик отдаёт буфер в ImageSurface без
         // конвертации. RgbA32 здесь приводил бы к перепутанным R/B.
@@ -760,91 +1183,82 @@ impl RdpConnection {
         // Дописываем ввод, который не ушёл из-за WouldBlock.
         self.flush_outgoing();
 
-        let Self {
-            framed,
-            stage,
-            image,
-            gfx,
-            decode_errors,
-            frame_errors,
-            latency_ms,
-            bytes_received,
-            clipboard_events,
-            input_sent_at,
-            close_reason,
-            image_dirty,
-            ..
-        } = self;
-        let (
-            framed,
-            stage,
-            image,
-            gfx,
-            decode_errors,
-            frame_errors,
-            latency_ms,
-            bytes_received,
-            clipboard_events,
-            input_sent_at,
-            close_reason,
-            image_dirty,
-        ) = match (
-            framed.as_mut(),
-            stage.as_mut(),
-            image.as_mut(),
-            gfx.as_ref(),
-            decode_errors,
-            frame_errors,
-            latency_ms,
-            bytes_received,
-            clipboard_events,
-            input_sent_at,
-            close_reason,
-            image_dirty,
-        ) {
-            (Some(f), Some(s), Some(i), g, de, fe, lat, br, ce, isa, cr, id) => {
-                (f, s, i, g, de, fe, lat, br, ce, isa, cr, id)
-            }
-            _ => return Err("RDP-сессия не инициализирована (нет framed/stage/image)".to_string()),
-        };
+        if self.reactivation.is_some() {
+            return self.run_reactivation();
+        }
 
-        let (action, payload) = match framed.read_pdu() {
-            Ok(pair) => pair,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // Данных пока нет — возвращаем состояние в сессию и даём GUI
-                // продолжить (вызывать run() снова по таймеру / активности).
-                return Ok(false);
+        let (action, payload) = {
+            let framed = self
+                .framed
+                .as_mut()
+                .ok_or("RDP-сессия не инициализирована (нет framed)")?;
+            match framed.read_pdu() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    // Данных пока нет — даём GUI продолжить (вызывать run()
+                    // снова по таймеру / активности).
+                    return Ok(false);
+                }
+                // Сервер закрыл соединение (штатный logoff или обрыв) — это не
+                // ошибка декодирования. UI покажет «сессия закрыта», а не красную
+                // строку «not enough bytes».
+                Err(e) if is_connection_closed(&e) => {
+                    self.close_reason = Some("сервер закрыл соединение".to_string());
+                    return Ok(false);
+                }
+                Err(e) => return Err(format!("ошибка чтения рамки: {e}")),
             }
-            // Сервер закрыл соединение (штатный logoff или обрыв) — это не
-            // ошибка декодирования. UI покажет «сессия закрыта», а не красную
-            // строку «not enough bytes».
-            Err(e) if is_connection_closed(&e) => {
-                *close_reason = Some("сервер закрыл соединение".to_string());
-                return Ok(false);
-            }
-            Err(e) => return Err(format!("ошибка чтения рамки: {e}")),
         };
 
         // Отклик измеряем от последнего отправленного ввода до первого
         // ответа сервера. Это не ICMP-RTT, но хорошо показывает, когда
         // сессия начинает «тормозить» на действиях пользователя.
-        if let Some(sent) = input_sent_at.take() {
+        if let Some(sent) = self.input_sent_at.take() {
             let elapsed = sent.elapsed();
             if elapsed <= Duration::from_secs(5) {
-                *latency_ms = Some(elapsed.as_millis().min(u128::from(u32::MAX)) as u32);
+                self.latency_ms = Some(elapsed.as_millis().min(u128::from(u32::MAX)) as u32);
             }
         }
-        *bytes_received = bytes_received.saturating_add(payload.len() as u64);
+        self.bytes_received = self.bytes_received.saturating_add(payload.len() as u64);
 
-        let outputs = match stage.process(image, action, &payload) {
-            Ok(outputs) => {
-                *decode_errors = 0;
-                if let Some(client) = stage.get_svc_processor_mut::<CliprdrClient>() {
-                    clipboard_events.extend(client.drain_events());
+        let mut clipboard_new = Vec::new();
+        let outputs = {
+            let stage = self
+                .stage
+                .as_mut()
+                .ok_or("RDP-сессия не инициализирована (нет stage)")?;
+            let image = self
+                .image
+                .as_mut()
+                .ok_or("RDP-сессия не инициализирована (нет image)")?;
+            match stage.process(image, action, &payload) {
+                Ok(outputs) => {
+                    if let Some(client) = stage.get_svc_processor_mut::<CliprdrClient>() {
+                        clipboard_new.extend(client.drain_events());
+                    }
+                    Ok(outputs)
                 }
+                Err(e) => Err(e),
+            }
+        };
+
+        let outputs = match outputs {
+            Ok(outputs) => {
+                self.decode_errors = 0;
+                self.clipboard_events.extend(clipboard_new);
                 outputs
             }
             Err(e) => {
+                // Сервер передаёт сессию другому процессу/сеансу (GNOME Remote
+                // Desktop): старый IronRDP не умеет разбирать Server Redirection
+                // и возвращает здесь ошибку декодирования. Проверяем кадр сами.
+                if action == ironrdp_pdu::Action::X224 {
+                    if let Some(pdu) = redirect::decode_redirection(&payload) {
+                        self.follow_handover(pdu)?;
+                        return Ok(true);
+                    }
+                }
+
                 // `Display` у ironrdp-error показывает только контекст и место
                 // создания ошибки — например, `[decode error @ .../function.rs:250]
                 // decode error`. Настоящая причина лежит в цепочке source.
@@ -853,46 +1267,83 @@ impl RdpConnection {
                 let report = e.report().to_string();
                 let is_decode = matches!(e.kind(), ironrdp_session::SessionErrorKind::Decode(_));
                 if is_decode {
-                    *decode_errors += 1;
-                    *frame_errors = frame_errors.saturating_add(1);
+                    self.decode_errors = self.decode_errors.saturating_add(1);
+                    self.frame_errors = self.frame_errors.saturating_add(1);
                     crate::logging::rdp_warn(&format!(
                         "кадр RDP ({} байт) не декодирован ({} подряд): {report}",
                         payload.len(),
-                        *decode_errors
+                        self.decode_errors
                     ));
-                    if *decode_errors <= MAX_CONSECUTIVE_DECODE_ERRORS {
+                    if self.decode_errors <= MAX_CONSECUTIVE_DECODE_ERRORS {
                         // Рамка уже прочитана целиком, поток не рассинхронизирован.
                         // Пропускаем битый графический/pointer-update и живём дальше.
                         return Ok(true);
                     }
                     return Err(format!(
                         "RDP: {} кадров подряд не декодированы. Последняя ошибка: {report}",
-                        *decode_errors
+                        self.decode_errors
                     ));
                 }
                 return Err(format!("ошибка обработки рамки: {report}"));
             }
         };
 
-        let mut terminated = None;
+        match self.process_active_outputs(outputs)? {
+            RunDisposition::Continue => Ok(true),
+            RunDisposition::Closed => Ok(false),
+            RunDisposition::Deactivate => {
+                self.start_reactivation()?;
+                self.run_reactivation()
+            }
+        }
+    }
+
+    /// Обрабатывает ответы активной стадии: отправляет ответные рамки,
+    /// обновляет изображение EGFX и замечает Terminate/DeactivateAll.
+    fn process_active_outputs(
+        &mut self,
+        outputs: Vec<ironrdp_session::ActiveStageOutput>,
+    ) -> Result<RunDisposition, String> {
+        let mut disposition = RunDisposition::Continue;
         for out in outputs {
             match out {
                 ironrdp_session::ActiveStageOutput::ResponseFrame(frame) => {
+                    let framed = self
+                        .framed
+                        .as_mut()
+                        .ok_or("RDP-сессия не инициализирована (нет framed)")?;
                     if let Err(e) = framed.write_all(&frame) {
                         if is_connection_closed(&e) {
-                            *close_reason = Some("сервер закрыл соединение".to_string());
-                            return Ok(false);
+                            self.close_reason = Some("сервер закрыл соединение".to_string());
+                            return Ok(RunDisposition::Closed);
                         }
                         return Err(format!("ошибка отправки ответа: {e}"));
                     }
                 }
                 ironrdp_session::ActiveStageOutput::Terminate(reason) => {
-                    terminated = Some(reason);
+                    let text = match reason {
+                        ironrdp_session::GracefulDisconnectReason::ServerInitiated => {
+                            "сервер завершил сеанс".to_string()
+                        }
+                        ironrdp_session::GracefulDisconnectReason::UserInitiated => {
+                            "сеанс завершён".to_string()
+                        }
+                        ironrdp_session::GracefulDisconnectReason::Other(description) => {
+                            format!("сервер завершил сеанс: {description}")
+                        }
+                    };
+                    self.close_reason = Some(text);
+                    return Ok(RunDisposition::Closed);
                 }
                 // Область кадра перерисована (в т.ч. курсор): UI заберёт
                 // пиксели в этом же или следующем шаге цикла просмотра.
                 ironrdp_session::ActiveStageOutput::GraphicsUpdate(_) => {
-                    *image_dirty = true;
+                    self.image_dirty = true;
+                }
+                // Сервер разорвал share (например, GNOME Remote Desktop после
+                // изменения размера). Запускаем Deactivation-Reactivation.
+                ironrdp_session::ActiveStageOutput::DeactivateAll => {
+                    disposition = RunDisposition::Deactivate;
                 }
                 // PointerBitmap/Position/Hidden/Default не приходят: курсор
                 // выбран программный (pointer_software_rendering), библиотека
@@ -903,31 +1354,490 @@ impl RdpConnection {
 
         // EGFX-канал разбирается внутри stage.process (через DrdynvcClient),
         // а готовые области компоновщика забираем здесь и накладываем в кадр.
-        if let Some(gfx) = gfx.as_ref() {
-            match gfx.sync_image(image) {
-                Ok(true) => *image_dirty = true,
-                Ok(false) => {}
-                Err(error) => return Err(error),
+        if let Some(gfx) = self.gfx.as_ref() {
+            if let Some(image) = self.image.as_mut() {
+                match gfx.sync_image(image) {
+                    Ok(true) => self.image_dirty = true,
+                    Ok(false) => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
 
-        if let Some(reason) = terminated {
-            let text = match reason {
-                ironrdp_session::GracefulDisconnectReason::ServerInitiated => {
-                    "сервер завершил сеанс".to_string()
-                }
-                ironrdp_session::GracefulDisconnectReason::UserInitiated => {
-                    "сеанс завершён".to_string()
-                }
-                ironrdp_session::GracefulDisconnectReason::Other(description) => {
-                    format!("сервер завершил сеанс: {description}")
+        Ok(disposition)
+    }
+
+    /// Начинает Deactivation-Reactivation Sequence с сохранённой фабрики
+    /// последовательности активации.
+    fn start_reactivation(&mut self) -> Result<(), String> {
+        let factory = self
+            .activation_factory
+            .as_ref()
+            .ok_or("RDP: нет фабрики активации для реактивации сессии")?;
+        self.reactivation = Some(Reactivation {
+            sequence: factory.create(),
+        });
+        Ok(())
+    }
+
+    /// Продолжает Deactivation-Reactivation Sequence, не блокируя GUI-поток.
+    /// Возвращает `Ok(false)`, если данных пока нет (продолжить в следующем
+    /// вызове `run()`), и `Ok(true)` после успешного завершения.
+    fn run_reactivation(&mut self) -> Result<bool, String> {
+        use ironrdp_connector::connection_activation::ConnectionActivationState;
+        use ironrdp_connector::Sequence as _;
+
+        loop {
+            let (action, payload) = {
+                let framed = self
+                    .framed
+                    .as_mut()
+                    .ok_or("RDP-сессия не инициализирована (нет framed)")?;
+                match framed.read_pdu() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        return Ok(false);
+                    }
+                    Err(e) if is_connection_closed(&e) => {
+                        self.close_reason = Some("сервер закрыл соединение".to_string());
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(format!("ошибка чтения рамки: {e}")),
                 }
             };
-            *close_reason = Some(text);
-            return Ok(false);
+
+            if action == ironrdp_pdu::Action::FastPath {
+                // Во время реактивации сервер может продолжать слать
+                // fast-path обновления; обрабатываем их как обычно и
+                // возвращаемся к ожиданию X.224-кадра активации.
+                let mut clipboard_new = Vec::new();
+                let outputs = {
+                    let stage = self
+                        .stage
+                        .as_mut()
+                        .ok_or("RDP-сессия не инициализирована (нет stage)")?;
+                    let image = self
+                        .image
+                        .as_mut()
+                        .ok_or("RDP-сессия не инициализирована (нет image)")?;
+                    match stage.process(image, action, &payload) {
+                        Ok(outputs) => {
+                            if let Some(client) = stage.get_svc_processor_mut::<CliprdrClient>() {
+                                clipboard_new.extend(client.drain_events());
+                            }
+                            Ok(outputs)
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                let outputs = outputs.map_err(|e| {
+                    format!(
+                        "ошибка обработки fast-path во время реактивации: {}",
+                        e.report()
+                    )
+                })?;
+                self.clipboard_events.extend(clipboard_new);
+                match self.process_active_outputs(outputs)? {
+                    RunDisposition::Closed => return Ok(false),
+                    RunDisposition::Continue | RunDisposition::Deactivate => {}
+                }
+                continue;
+            }
+
+            // Для Standard RDP Security (RC4) входящий X.224-кадр нужно
+            // расшифровать до передачи последовательности активации; для
+            // TLS функция ничего не делает.
+            let frame = {
+                let stage = self
+                    .stage
+                    .as_ref()
+                    .ok_or("RDP-сессия не инициализирована (нет stage)")?;
+                stage
+                    .decrypt_inbound_frame(ironrdp_pdu::Action::X224, &payload)
+                    .map_err(|e| format!("ошибка расшифровки PDU реактивации: {}", e.report()))?
+                    .into_owned()
+            };
+
+            let mut buf = ironrdp_pdu::WriteBuf::new();
+            let (written, finalized) = {
+                let reactivation = self
+                    .reactivation
+                    .as_mut()
+                    .ok_or("RDP: последовательность реактивации не найдена")?;
+                let written = reactivation
+                    .sequence
+                    .step(&frame, &mut buf)
+                    .map_err(|e| format!("ошибка реактивации RDP: {}", describe_error(&e)))?;
+                let finalized = match reactivation.sequence.connection_activation_state() {
+                    ConnectionActivationState::Finalized {
+                        desktop_size,
+                        share_id,
+                        enable_server_pointer,
+                        pointer_software_rendering,
+                    } => Some((
+                        desktop_size,
+                        share_id,
+                        enable_server_pointer,
+                        pointer_software_rendering,
+                    )),
+                    _ => None,
+                };
+                (written, finalized)
+            };
+
+            if written.size().is_some() {
+                let secured = {
+                    let stage = self
+                        .stage
+                        .as_ref()
+                        .ok_or("RDP-сессия не инициализирована (нет stage)")?;
+                    stage
+                        .secure_outgoing_frame(buf.filled().to_vec())
+                        .map_err(|e| format!("ошибка шифрования PDU реактивации: {}", e.report()))?
+                };
+                if !secured.is_empty() && !queue_input(&mut self.outgoing, secured) {
+                    return Err("очередь ввода RDP переполнена при реактивации".to_string());
+                }
+                self.flush_outgoing();
+            }
+
+            if let Some((
+                desktop_size,
+                share_id,
+                enable_server_pointer,
+                pointer_software_rendering,
+            )) = finalized
+            {
+                self.image = Some(ironrdp_session::image::DecodedImage::new(
+                    ironrdp_graphics::image_processing::PixelFormat::BgrA32,
+                    desktop_size.width,
+                    desktop_size.height,
+                ));
+
+                let (io_channel_id, user_channel_id) = {
+                    let reactivation = self
+                        .reactivation
+                        .as_ref()
+                        .ok_or("RDP: последовательность реактивации не найдена")?;
+                    (
+                        reactivation.sequence.io_channel_id(),
+                        reactivation.sequence.user_channel_id(),
+                    )
+                };
+                {
+                    let stage = self
+                        .stage
+                        .as_mut()
+                        .ok_or("RDP-сессия не инициализирована (нет stage)")?;
+                    stage.reactivate(
+                        io_channel_id,
+                        user_channel_id,
+                        share_id,
+                        enable_server_pointer,
+                        pointer_software_rendering,
+                    );
+                }
+
+                self.reactivation = None;
+                self.decode_errors = 0;
+                self.frame_errors = 0;
+                self.latency_ms = None;
+                self.input_sent_at = None;
+                self.bytes_received = 0;
+                self.image_dirty = true;
+                crate::logging::rdp_info(&format!(
+                    "RDP: реактивация завершена, экран {}x{}",
+                    desktop_size.width, desktop_size.height
+                ));
+                self.request_full_refresh()?;
+                return Ok(true);
+            }
+        }
+    }
+
+    /// Выполняет Server Redirection после NLA: проверяет PDU, закрывает старое
+    /// соединение и переподключается к тому же адресу с RDSTLS и закреплённым
+    /// сертификатом цели. При повторном перенаправлении на этапе лицензирования
+    /// новой ноги следует ему (не более двух ног суммарно).
+    fn follow_handover(
+        &mut self,
+        pdu: ironrdp_pdu_new::rdp::server_redirection::ServerRedirectionPdu,
+    ) -> Result<(), String> {
+        if !self.nla_active {
+            return Err(
+                "сервер запросил передачу сеанса без NLA; передача выполняется только \
+                 после входа по NLA"
+                    .to_string(),
+            );
+        }
+        if self.handover_count >= redirect::MAX_HANDOVERS {
+            return Err(
+                "сервер запросил ещё одну передачу сеанса; допускается не более двух".to_string(),
+            );
+        }
+        let mut handover = match redirect::handover(pdu) {
+            Ok(h) => h,
+            Err(redirect::Refused(message)) => {
+                return Err(format!("перенаправление отклонено: {message}"));
+            }
+        };
+        let peer = self
+            .peer_addr
+            .ok_or("неизвестен адрес сервера для переподключения после перенаправления")?;
+
+        crate::logging::rdp_info(&format!(
+            "RDP: сервер передаёт сеанс; переподключение к {peer} (передача {}/{})",
+            self.handover_count + 1,
+            redirect::MAX_HANDOVERS
+        ));
+
+        // Старое соединение закрывается до начала нового: сервер передаёт
+        // сокет другому процессу/сеансу.
+        self.framed = None;
+        self.stage = None;
+        self.image = None;
+        self.gfx = None;
+        self.reactivation = None;
+        self.outgoing.clear();
+
+        let mut followed = self.handover_count;
+        loop {
+            let outcome = self.connect_handover_leg(peer, &handover)?;
+            followed = followed.saturating_add(1);
+            match outcome {
+                HandoverLegOutcome::Connected {
+                    framed,
+                    gfx,
+                    result,
+                } => {
+                    self.framed = Some(framed);
+                    self.gfx = Some(gfx);
+                    self.set_nonblocking(true)?;
+                    self.handover_count = followed;
+                    // После RDSTLS соединение защищено TLS, но нового CredSSP
+                    // нет; NLA исходной сессии уже пройден, поэтому повторные
+                    // передачи по-прежнему разрешены.
+                    self.security = RdpSecurity::Tls;
+                    self.decode_errors = 0;
+                    self.frame_errors = 0;
+                    self.latency_ms = None;
+                    self.input_sent_at = None;
+                    self.bytes_received = 0;
+                    self.setup_active_stage(*result);
+                    self.image_dirty = true;
+                    crate::logging::rdp_info(&format!(
+                        "RDP: передача сеанса завершена (всего передач: {})",
+                        self.handover_count
+                    ));
+                    let _ = self.request_full_refresh();
+                    return Ok(());
+                }
+                HandoverLegOutcome::Redirect(next_pdu) => {
+                    if followed >= redirect::MAX_HANDOVERS {
+                        return Err(
+                            "сервер запросил ещё одну передачу сеанса; допускается не более двух"
+                                .to_string(),
+                        );
+                    }
+                    handover = match redirect::handover(*next_pdu) {
+                        Ok(h) => h,
+                        Err(redirect::Refused(message)) => {
+                            return Err(format!("повторное перенаправление отклонено: {message}"));
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    /// Одна нога передачи: TCP к уже известному адресу, X.224 с routing token,
+    /// RDSTLS поверх TLS с закреплённым сертификатом и остаток RDP-подключения.
+    fn connect_handover_leg(
+        &self,
+        peer: SocketAddr,
+        handover: &redirect::Handover,
+    ) -> Result<HandoverLegOutcome, String> {
+        use ironrdp_connector::{ClientConnectorState, Sequence as _};
+
+        let mut tcp = TcpStream::connect_timeout(&peer, RDP_CONNECT_TIMEOUT)
+            .map_err(|e| format!("не удалось переподключиться к {peer}: {e}"))?;
+        tcp.set_read_timeout(Some(RDP_IO_TIMEOUT))
+            .map_err(|e| format!("не удалось задать тайм-аут чтения: {e}"))?;
+        tcp.set_write_timeout(Some(RDP_IO_TIMEOUT))
+            .map_err(|e| format!("не удалось задать тайм-аут записи: {e}"))?;
+        let client_addr = tcp
+            .local_addr()
+            .map_err(|e| format!("не удалось получить локальный адрес: {e}"))?;
+
+        let request = ironrdp_pdu_new::nego::ConnectionRequestWithOpaqueRoutingToken {
+            request: ironrdp_pdu_new::nego::ConnectionRequest {
+                nego_data: None,
+                flags: ironrdp_pdu_new::nego::RequestFlags::empty(),
+                protocol: ironrdp_pdu_new::nego::SecurityProtocol::RDSTLS
+                    | ironrdp_pdu_new::nego::SecurityProtocol::SSL,
+                correlation_info: None,
+            },
+            routing_token: ironrdp_pdu_new::nego::OpaqueRoutingToken(
+                handover.routing_token.clone(),
+            ),
+        };
+        let request_bytes = ironrdp_core_new::encode_vec(&ironrdp_pdu_new::x224::X224(request))
+            .map_err(|e| format!("не удалось закодировать запрос переподключения: {e}"))?;
+        tcp.write_all(&request_bytes)
+            .map_err(|e| format!("не удалось отправить запрос переподключения: {e}"))?;
+        tcp.flush()
+            .map_err(|e| format!("не удалось отправить запрос переподключения: {e}"))?;
+
+        let mut framed = ironrdp_blocking::Framed::new(tcp);
+        let confirm = framed
+            .read_by_hint(&ironrdp_pdu::X224_HINT)
+            .map_err(|e| format!("не удалось получить подтверждение переподключения: {e}"))?;
+        let selected = match ironrdp_core_new::decode::<
+            ironrdp_pdu_new::x224::X224<ironrdp_pdu_new::nego::ConnectionConfirm>,
+        >(&confirm)
+        {
+            Ok(ironrdp_pdu_new::x224::X224(
+                ironrdp_pdu_new::nego::ConnectionConfirm::Response { protocol, .. },
+            )) => protocol,
+            Ok(ironrdp_pdu_new::x224::X224(
+                ironrdp_pdu_new::nego::ConnectionConfirm::Failure { code },
+            )) => {
+                return Err(format!(
+                    "сервер отклонил переподключение после перенаправления ({code:?})"
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "не удалось разобрать подтверждение переподключения: {e}"
+                ));
+            }
+        };
+        if selected != ironrdp_pdu_new::nego::SecurityProtocol::RDSTLS {
+            return Err(format!(
+                "сервер выбрал {selected:?} вместо RDSTLS; одноразовый пароль \
+                 передаётся только через RDSTLS"
+            ));
         }
 
-        Ok(true)
+        let (tcp, leftover) = framed.into_inner();
+        if !leftover.is_empty() {
+            return Err(
+                "сервер прислал данные до TLS-рукопожатия после перенаправления".to_string(),
+            );
+        }
+
+        let tls_config = Arc::new(pinned_tls_client_config(handover.certificate_sha256));
+        let server_name = rustls::pki_types::ServerName::try_from(self.profile.host.clone())
+            .map_err(|e| format!("некорректное имя сервера: {e}"))?;
+        let client = rustls::ClientConnection::new(tls_config, server_name)
+            .map_err(|e| format!("ошибка создания TLS-соединения после перенаправления: {e}"))?;
+        let stream = PrefixedStream::new(Vec::new(), tcp);
+        let mut tls_stream = rustls::StreamOwned::new(client, stream);
+        tls_stream
+            .conn
+            .complete_io(&mut tls_stream.sock)
+            .map_err(|e| format!("ошибка TLS-рукопожатия после перенаправления: {e}"))?;
+
+        // RDSTLS: возможности сервера, одноразовые учётные данные, вердикт.
+        let mut caps = [0u8; redirect::CAPABILITIES_LEN];
+        tls_stream
+            .read_exact(&mut caps)
+            .map_err(|e| format!("RDSTLS: не удалось прочитать возможности сервера: {e}"))?;
+        redirect::check_capabilities(&caps).map_err(|m| format!("RDSTLS: {m}"))?;
+        let auth = redirect::auth_request(handover).map_err(|m| format!("RDSTLS: {m}"))?;
+        tls_stream
+            .write_all(&auth)
+            .map_err(|e| format!("RDSTLS: не удалось отправить учётные данные: {e}"))?;
+        tls_stream
+            .flush()
+            .map_err(|e| format!("RDSTLS: не удалось отправить учётные данные: {e}"))?;
+        drop(auth);
+        let mut response = [0u8; redirect::AUTH_RESPONSE_LEN];
+        tls_stream
+            .read_exact(&mut response)
+            .map_err(|e| format!("RDSTLS: не удалось прочитать ответ сервера: {e}"))?;
+        match redirect::check_auth_response(&response) {
+            Ok(()) => {}
+            Err(redirect::AuthFailure::Malformed) => {
+                return Err("RDSTLS: некорректный ответ сервера".to_string());
+            }
+            Err(redirect::AuthFailure::Refused(code)) => {
+                return Err(format!(
+                    "RDSTLS: сервер отклонил вход (0x{code:08x}, {})",
+                    redirect::result_name(code)
+                ));
+            }
+        }
+
+        let mut framed = ironrdp_blocking::Framed::new(SessionStream::Tls(Box::new(tls_stream)));
+        let gfx = GfxSession::new();
+        let connector_config = self.build_connector_config(
+            ironrdp_connector::Credentials::UsernamePassword {
+                username: handover.username.to_string(),
+                password: String::new(),
+            },
+            None,
+            false,
+            false,
+            true,
+            false,
+        );
+        let mut connector = ironrdp_connector::ClientConnector::new(connector_config, client_addr)
+            .with_cluster_data(ironrdp_pdu::gcc::ClientClusterData {
+                flags: ironrdp_pdu::gcc::RedirectionFlags::REDIRECTION_SUPPORTED
+                    | ironrdp_pdu::gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID,
+                redirection_version: ironrdp_pdu::gcc::RedirectionVersion::V4,
+                redirected_session_id: handover.session_id,
+            });
+        self.attach_channels(&mut connector, &gfx);
+
+        // Передаём коннектору уже полученное Connection Confirm так, будто он
+        // сам запросил RDSTLS: дальше он ведёт MCS/лицензирование/активацию.
+        connector.state = ClientConnectorState::ConnectionInitiationWaitConfirm {
+            requested_protocol: ironrdp_pdu::nego::SecurityProtocol::RDSTLS
+                | ironrdp_pdu::nego::SecurityProtocol::SSL,
+        };
+        let mut scratch = ironrdp_pdu::WriteBuf::new();
+        connector.step(&confirm, &mut scratch).map_err(|e| {
+            format!(
+                "ошибка разбора подтверждения RDSTLS: {}",
+                describe_error(&e)
+            )
+        })?;
+        let selected_ok = matches!(
+            connector.state,
+            ClientConnectorState::EnhancedSecurityUpgrade { selected_protocol }
+                if selected_protocol == ironrdp_pdu::nego::SecurityProtocol::RDSTLS
+        );
+        if !selected_ok {
+            return Err(
+                "последовательность подключения после перенаправления не согласована с RDSTLS"
+                    .to_string(),
+            );
+        }
+        connector.mark_security_upgrade_as_done();
+
+        let outcome = finalize_connection(
+            connector,
+            &mut framed,
+            &mut RdpNetworkClient {
+                ignore_certificate: false,
+            },
+            ironrdp_connector::ServerName::from(self.profile.host.clone()),
+            Vec::new(),
+            true,
+            true,
+        )
+        .map_err(|e| format!("ошибка подключения после перенаправления: {e}"))?;
+
+        match outcome {
+            FinalizeOutcome::Connected(result) => Ok(HandoverLegOutcome::Connected {
+                framed,
+                gfx,
+                result,
+            }),
+            FinalizeOutcome::Redirect(pdu) => Ok(HandoverLegOutcome::Redirect(pdu)),
+        }
     }
 
     /// Причина штатного закрытия сессии; `None`, пока сессия активна.
@@ -1480,53 +2390,22 @@ fn extract_tls_server_public_key(
 }
 
 impl RdpConnection {
-    /// Подключение к RDP-серверу в выбранном режиме безопасности.
-    ///
-    /// `credssp = true` — NLA (CredSSP), `false` — без NLA.
-    /// `tls = true` — дополнительно предлагать серверу PROTOCOL_SSL.
-    /// `legacy = true` — Standard RDP Security (PROTOCOL_RDP, RC4, без TLS).
-    fn connect_with(&mut self, credssp: bool, tls: bool, legacy: bool) -> Result<(), String> {
+    /// Собирает конфигурацию коннектора IronRDP из профиля и заданных
+    /// параметров безопасности/учётных данных. Общая для обычного подключения
+    /// и для переподключения после Server Redirection.
+    fn build_connector_config(
+        &self,
+        credentials: ironrdp_connector::Credentials,
+        domain: Option<String>,
+        autologon: bool,
+        credssp: bool,
+        tls: bool,
+        legacy: bool,
+    ) -> ironrdp_connector::Config {
         let opts = &self.profile.rdp_options;
-
-        // Каждая попытка подключения получает свежий графический конвейер:
-        // слушатель EGFX привязывается к DrdynvcClient этого коннектора.
-        self.gfx = None;
-        let gfx = GfxSession::new();
-
-        // 1. TCP-подключение к RDP-серверу. connect_timeout не даёт окну
-        //    висеть на системном тайм-ауте, если хост выключен или молчит.
-        let addr = format!("{}:{}", self.profile.host, self.profile.port);
-        let tcp_stream = tcp_connect(&self.profile.host, self.profile.port, RDP_CONNECT_TIMEOUT)
-            .map_err(|e| format!("не удалось подключиться к {addr}: {e}"))?;
-        tcp_stream
-            .set_read_timeout(Some(RDP_IO_TIMEOUT))
-            .map_err(|e| format!("не удалось задать тайм-аут чтения: {e}"))?;
-        tcp_stream
-            .set_write_timeout(Some(RDP_IO_TIMEOUT))
-            .map_err(|e| format!("не удалось задать тайм-аут записи: {e}"))?;
-
-        let client_addr = tcp_stream
-            .local_addr()
-            .map_err(|e| format!("не удалось получить локальный адрес: {e}"))?;
-
-        // 2. Оборачиваем TCP-стрим в blocking Framed
-        let mut framed = ironrdp_blocking::Framed::new(tcp_stream);
-
-        // 3. Формируем конфигурацию коннектора IronRDP
-        let username = profile_username(&self.profile).ok_or("не указан логин")?;
-        let password = self
-            .profile
-            .password
-            .as_ref()
-            .map(|p| p.expose_secret())
-            .unwrap_or("");
-        let (username, domain) = normalize_rdp_identity(username, &opts.domain)?;
-        // 0x0 = «разрешение не задано» (быстрое подключение или старый
-        // профиль). Раньше такое превращалось в 1x1 и рендер падал, теперь
-        // используем разумное разрешение по умолчанию.
         let (width, height) = effective_desktop_size(opts.width, opts.height);
 
-        let connector_config = ironrdp_connector::Config {
+        ironrdp_connector::Config {
             desktop_size: ironrdp_connector::DesktopSize {
                 width: width as u16,
                 height: height as u16,
@@ -1535,10 +2414,7 @@ impl RdpConnection {
             enable_tls: tls,
             // NLA (CredSSP) — обязателен для современных серверов Windows.
             enable_credssp: credssp,
-            credentials: ironrdp_connector::Credentials::UsernamePassword {
-                username: username.to_string(),
-                password: password.to_string(),
-            },
+            credentials,
             domain,
             client_build: 0,
             client_name: "remotix".to_string(),
@@ -1558,7 +2434,7 @@ impl RdpConnection {
             // xrdp и другие не-Windows серверы используют Client Info для
             // автоматического входа. Без этого флага они показывают экран
             // логина даже при сохранённых в профиле учётных данных.
-            autologon: !password.is_empty(),
+            autologon,
             enable_audio_playback: false,
             performance_flags: ironrdp_pdu::rdp::client_info::PerformanceFlags::default(),
             license_cache: None,
@@ -1575,19 +2451,31 @@ impl RdpConnection {
             pointer_software_rendering: true,
             multitransport_flags: None,
             enable_standard_rdp_security: legacy,
-        };
+        }
+    }
 
-        // 4. Создаём коннектор IronRDP и регистрируем CLIPRDR до отправки
-        //    GCC-блоков: сервер должен увидеть канал в Channel Definition.
-        let mut connector = ironrdp_connector::ClientConnector::new(connector_config, client_addr);
+    /// Регистрирует статические и динамические каналы на коннекторе.
+    fn attach_channels(
+        &self,
+        connector: &mut ironrdp_connector::ClientConnector,
+        gfx: &GfxSession,
+    ) {
+        let opts = &self.profile.rdp_options;
+
         if self.clipboard.enabled {
             connector.attach_static_channel(CliprdrClient::new(self.clipboard));
         }
         // DRDYNVC + EGFX: динамический канал графики. Windows-серверы
         // используют его для современного кодирования рабочего стола
         // (RemoteFX Progressive, Planar, ClearCodec), что заметно снижает
-        // задержку по сравнению с legacy-bitmap-обновлениями.
-        connector.attach_static_channel(DrdynvcClient::new().with_listener(gfx.listener()));
+        // задержку по сравнению с legacy-bitmap-обновлениями. DisplayControl
+        // тоже принимаем: его открывают GNOME Remote Desktop и xrdp; без
+        // слушателя сервер получает NO_LISTENER и может завершить сессию.
+        connector.attach_static_channel(
+            DrdynvcClient::new()
+                .with_listener(gfx.listener())
+                .with_listener(DisplayControlListener),
+        );
         // RDPDR (диски/принтеры) Windows активирует только вместе с RDPSND.
         // Бэкенд создаётся, даже если включено только одно перенаправление:
         // канал один, а состав устройств задаётся ниже.
@@ -1626,6 +2514,68 @@ impl RdpConnection {
                 }
             }
         }
+    }
+
+    /// Подключение к RDP-серверу в выбранном режиме безопасности.
+    ///
+    /// `credssp = true` — NLA (CredSSP), `false` — без NLA.
+    /// `tls = true` — дополнительно предлагать серверу PROTOCOL_SSL.
+    /// `legacy = true` — Standard RDP Security (PROTOCOL_RDP, RC4, без TLS).
+    fn connect_with(&mut self, credssp: bool, tls: bool, legacy: bool) -> Result<(), String> {
+        let opts = &self.profile.rdp_options;
+
+        // Каждая попытка подключения получает свежий графический конвейер:
+        // слушатель EGFX привязывается к DrdynvcClient этого коннектора.
+        self.gfx = None;
+        let gfx = GfxSession::new();
+
+        // 1. TCP-подключение к RDP-серверу. connect_timeout не даёт окну
+        //    висеть на системном тайм-ауте, если хост выключен или молчит.
+        let addr = format!("{}:{}", self.profile.host, self.profile.port);
+        let tcp_stream = tcp_connect(&self.profile.host, self.profile.port, RDP_CONNECT_TIMEOUT)
+            .map_err(|e| format!("не удалось подключиться к {addr}: {e}"))?;
+        tcp_stream
+            .set_read_timeout(Some(RDP_IO_TIMEOUT))
+            .map_err(|e| format!("не удалось задать тайм-аут чтения: {e}"))?;
+        tcp_stream
+            .set_write_timeout(Some(RDP_IO_TIMEOUT))
+            .map_err(|e| format!("не удалось задать тайм-аут записи: {e}"))?;
+
+        let client_addr = tcp_stream
+            .local_addr()
+            .map_err(|e| format!("не удалось получить локальный адрес: {e}"))?;
+        let peer_addr = tcp_stream
+            .peer_addr()
+            .map_err(|e| format!("не удалось получить адрес сервера: {e}"))?;
+
+        // 2. Оборачиваем TCP-стрим в blocking Framed
+        let mut framed = ironrdp_blocking::Framed::new(tcp_stream);
+
+        // 3. Формируем конфигурацию коннектора IronRDP
+        let username = profile_username(&self.profile).ok_or("не указан логин")?;
+        let password = self
+            .profile
+            .password
+            .as_ref()
+            .map(|p| p.expose_secret())
+            .unwrap_or("");
+        let (username, domain) = normalize_rdp_identity(username, &opts.domain)?;
+        let connector_config = self.build_connector_config(
+            ironrdp_connector::Credentials::UsernamePassword {
+                username: username.to_string(),
+                password: password.to_string(),
+            },
+            domain,
+            !password.is_empty(),
+            credssp,
+            tls,
+            legacy,
+        );
+
+        // 4. Создаём коннектор IronRDP и регистрируем каналы до отправки
+        //    GCC-блоков: сервер должен увидеть их в Channel Definition.
+        let mut connector = ironrdp_connector::ClientConnector::new(connector_config, client_addr);
+        self.attach_channels(&mut connector, &gfx);
 
         // 5. Запускаем процедуру подключения (до TLS-апгрейда)
         let should_upgrade =
@@ -1686,8 +2636,11 @@ impl RdpConnection {
         };
 
         // 9. Завершаем процедуру подключения (NLA — через RdpNetworkClient).
-        let connection_result = ironrdp_blocking::connect_finalize(
-            upgraded,
+        //    Для TLS/NLA перехватываем неожиданные PDU на этапе лицензирования
+        //    (Server Redirection, Set Error Info, AutoDetect вне message
+        //    channel). Первоначальное перенаправление не выполняем: это
+        //    балансировка нагрузки, а не передача уже открытой сессии.
+        let outcome = finalize_connection(
             connector,
             &mut framed,
             &mut RdpNetworkClient {
@@ -1695,9 +2648,20 @@ impl RdpConnection {
             },
             ironrdp_connector::ServerName::from(self.profile.host.clone()),
             server_public_key,
-            None, // kerberos_config
+            !legacy,
+            false,
         )
-        .map_err(|e| format!("ошибка завершения RDP-подключения: {}", describe_error(&e)))?;
+        .map_err(|e| format!("ошибка завершения RDP-подключения: {e}"))?;
+        let connection_result = match outcome {
+            FinalizeOutcome::Connected(result) => *result,
+            FinalizeOutcome::Redirect(_) => {
+                return Err(
+                    "сервер предложил перенаправление на этапе первоначального подключения"
+                        .to_string(),
+                );
+            }
+        };
+        let _ = upgraded;
 
         // 10. Фиксируем фактический протокол безопасности для индикатора:
         //     NLA только если коннектор реально прошёл CredSSP.
@@ -1724,6 +2688,9 @@ impl RdpConnection {
         //     в изображение методом run().
         self.framed = Some(framed);
         self.gfx = Some(gfx);
+        self.peer_addr = Some(peer_addr);
+        self.nla_active = nla_active;
+        self.handover_count = 0;
         self.setup_active_stage(connection_result);
         self.connected = true;
         Ok(())
@@ -1763,8 +2730,8 @@ impl RdpConnection {
     /// Некоторые RDP-серверы (в частности, xrdp и часть сборок Windows)
     /// после подключения не отправляют первый полный кадр, если клиент не
     /// поддержал Refresh Rect. Для пользователя это выглядит как чёрный
-    /// экран при статусе «TLS 0 к/с». Запрос также используется кнопкой
-    /// «⟳» в просмотрщике.
+    /// экран при статусе «TLS 0 к/с». Запрос также используется для
+    /// автоматического восстановления содержимого после reactivation.
     pub fn request_full_refresh(&mut self) -> Result<(), String> {
         use ironrdp_pdu::geometry::InclusiveRectangle;
         use ironrdp_pdu::rdp::headers::ShareDataPdu;
@@ -1976,33 +2943,6 @@ impl RdpConnection {
         };
         let pdu = FastPathInput::single(event);
         self.write_input_frame(ironrdp_pdu::encode_vec(&pdu).unwrap_or_default());
-    }
-
-    /// Отправить в удалённую сессию последовательность `Ctrl+Alt+Del`.
-    ///
-    /// Сервер RDP отслеживает состояние модификаторов по самим событиям
-    /// клавиатуры, поэтому достаточно послать нажатие Ctrl, Alt и Delete
-    /// (с флагом «расширенная клавиша»).
-    pub fn send_ctrl_alt_del(&mut self) {
-        const CTRL: RdpKey = RdpKey::Scancode {
-            code: 0x1d,
-            extended: false,
-        };
-        const ALT: RdpKey = RdpKey::Scancode {
-            code: 0x38,
-            extended: false,
-        };
-        const DEL: RdpKey = RdpKey::Scancode {
-            code: 0x53,
-            extended: true,
-        };
-
-        self.send_key(CTRL, true);
-        self.send_key(ALT, true);
-        self.send_key(DEL, true);
-        self.send_key(DEL, false);
-        self.send_key(ALT, false);
-        self.send_key(CTRL, false);
     }
 
     /// Отправить движение/клик мыши (fast-path Mouse-событие).
@@ -2917,6 +3857,177 @@ mod tests {
             return;
         }
         assert!(tls_client_config(false).is_ok());
+    }
+
+    #[test]
+    fn auto_detect_responder_handles_connect_time_requests_only() {
+        use ironrdp_pdu::rdp::autodetect::{
+            AutoDetectResponse as OldResponse, BW_RESULTS_CONNECT_TIME,
+        };
+        use ironrdp_pdu_new::rdp::autodetect::{
+            AutoDetectRequest as NewRequest, BW_START_CONNECT_TIME, BW_START_RELIABLE_UDP,
+            BW_STOP_CONNECT_TIME, BW_STOP_RELIABLE_UDP, RTT_REQUEST_CONNECT_TIME,
+        };
+
+        let start = Instant::now();
+        let mut responder = AutoDetectResponder::default();
+
+        let rtt = responder
+            .answer(
+                NewRequest::RttRequest {
+                    sequence_number: 42,
+                    request_type: RTT_REQUEST_CONNECT_TIME,
+                },
+                start,
+            )
+            .expect("RTT-запрос должен получить ответ");
+        assert_eq!(
+            rtt.response,
+            OldResponse::RttResponse {
+                sequence_number: 42
+            }
+        );
+
+        assert!(responder
+            .answer(
+                NewRequest::BandwidthMeasureStart {
+                    sequence_number: 1,
+                    request_type: BW_START_RELIABLE_UDP,
+                },
+                start,
+            )
+            .is_none());
+        assert!(responder
+            .answer(
+                NewRequest::BandwidthMeasurePayload {
+                    sequence_number: 1,
+                    payload: vec![0; 120],
+                },
+                start,
+            )
+            .is_none());
+        assert!(responder
+            .answer(
+                NewRequest::BandwidthMeasureStop {
+                    sequence_number: 1,
+                    request_type: BW_STOP_RELIABLE_UDP,
+                    payload: None,
+                },
+                start,
+            )
+            .is_none());
+
+        assert!(responder
+            .answer(
+                NewRequest::BandwidthMeasureStart {
+                    sequence_number: 7,
+                    request_type: BW_START_CONNECT_TIME,
+                },
+                start,
+            )
+            .is_none());
+        assert!(responder
+            .answer(
+                NewRequest::BandwidthMeasurePayload {
+                    sequence_number: 7,
+                    payload: vec![0; 100],
+                },
+                start + Duration::from_millis(5),
+            )
+            .is_none());
+        assert!(responder
+            .answer(
+                NewRequest::BandwidthMeasurePayload {
+                    sequence_number: 7,
+                    payload: vec![0; 50],
+                },
+                start + Duration::from_millis(10),
+            )
+            .is_none());
+        let stop = responder
+            .answer(
+                NewRequest::BandwidthMeasureStop {
+                    sequence_number: 7,
+                    request_type: BW_STOP_CONNECT_TIME,
+                    payload: None,
+                },
+                start + Duration::from_millis(25),
+            )
+            .expect("Stop connect-time должен получить результаты");
+        assert_eq!(
+            stop.response,
+            OldResponse::BandwidthMeasureResults {
+                sequence_number: 7,
+                response_type: BW_RESULTS_CONNECT_TIME,
+                time_delta_ms: 25,
+                byte_count: 166,
+            }
+        );
+
+        let repeated = responder
+            .answer(
+                NewRequest::BandwidthMeasureStop {
+                    sequence_number: 8,
+                    request_type: BW_STOP_CONNECT_TIME,
+                    payload: None,
+                },
+                start + Duration::from_millis(30),
+            )
+            .expect("повторный Stop получает безопасный нулевой результат");
+        assert_eq!(
+            repeated.response,
+            OldResponse::BandwidthMeasureResults {
+                sequence_number: 8,
+                response_type: BW_RESULTS_CONNECT_TIME,
+                time_delta_ms: 1,
+                byte_count: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn pinned_verifier_accepts_only_the_redirection_certificate() {
+        use rustls::client::danger::ServerCertVerifier as _;
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+        let der = include_bytes!("../../tests/fixtures/rsa2048-crt.der").to_vec();
+        let cert = CertificateDer::from(der.clone());
+        let verifier = PinnedCertificateVerifier {
+            sha256: redirect::certificate_sha256(&der),
+            supported: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        };
+        let name = ServerName::try_from("example.test").expect("DNS-имя");
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(0));
+
+        assert!(
+            verifier
+                .verify_server_cert(&cert, &[], &name, &[], now)
+                .is_ok(),
+            "закреплённый сертификат должен приниматься"
+        );
+        let error = verifier
+            .verify_server_cert(
+                &CertificateDer::from(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+                &[],
+                &name,
+                &[],
+                now,
+            )
+            .expect_err("другой сертификат должен отвергаться");
+        assert!(
+            matches!(
+                error,
+                rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure
+                )
+            ),
+            "ожидалась ошибка закрепления, получено {error:?}"
+        );
+        assert!(
+            !verifier.supported_verify_schemes().is_empty(),
+            "должны поддерживаться схемы подписи TLS"
+        );
+        let _ = pinned_tls_client_config(redirect::certificate_sha256(&der));
     }
 
     #[test]

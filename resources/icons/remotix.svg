@@ -1,7 +1,32 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <rect x="8" y="16" width="112" height="80" rx="10" fill="#2d6da3"/>
-  <rect x="16" y="24" width="96" height="56" rx="4" fill="#0d2b45"/>
-  <text x="64" y="60" font-family="monospace" font-size="22" fill="#7fd1ff" text-anchor="middle">ssh&gt;_</text>
-  <rect x="44" y="100" width="40" height="10" rx="3" fill="#2d6da3"/>
-  <rect x="28" y="108" width="72" height="6" rx="3" fill="#1f4e79"/>
+  <defs>
+    <linearGradient id="bg" x1="10" y1="8" x2="118" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1F2C44"/>
+      <stop offset="0.55" stop-color="#121B2C"/>
+      <stop offset="1" stop-color="#090E17"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="34" cy="22" r="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF9E52" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#FF9E52" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mark" x1="38" y1="28" x2="92" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFB45E"/>
+      <stop offset="1" stop-color="#F25C3D"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="96" y1="24" x2="102" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#72E8FA"/>
+      <stop offset="1" stop-color="#32B8D8"/>
+    </linearGradient>
+    <clipPath id="tile">
+      <rect x="4" y="4" width="120" height="120" rx="30"/>
+    </clipPath>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="30" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <circle cx="34" cy="22" r="86" fill="url(#glow)"/>
+  </g>
+  <rect x="5.5" y="5.5" width="117" height="117" rx="28.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="3"/>
+  <path d="M40 96 V32 H61 C77 32 86 40.5 86 54 C86 67 77 75 63 76 L88 96" fill="none" stroke="url(#mark)" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="99" cy="33" r="7.5" fill="url(#accent)"/>
+  <circle cx="99" cy="33" r="14.5" fill="none" stroke="#72E8FA" stroke-opacity="0.35" stroke-width="3"/>
 </svg>

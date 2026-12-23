@@ -79,7 +79,6 @@ struct DarkPalette {
     warn: &'static str,
     error: &'static str,
     orange: &'static str,
-    logo_fg: &'static str,
     focus: &'static str,
 }
 
@@ -109,7 +108,6 @@ const DARK_PALETTES: &[DarkPalette] = &[
         warn: "#F0B658",
         error: "#F2777A",
         orange: "#F0883E",
-        logo_fg: "#1A120A",
         focus: "#F0883E",
     },
     // «Cosmic»: глубокий индиго.
@@ -136,7 +134,6 @@ const DARK_PALETTES: &[DarkPalette] = &[
         warn: "#F6C177",
         error: "#FF8A8A",
         orange: "#FF9F5A",
-        logo_fg: "#1B112B",
         focus: "#B7A6FF",
     },
     // «Океан»: холодные бирюзовые тона.
@@ -163,7 +160,6 @@ const DARK_PALETTES: &[DarkPalette] = &[
         warn: "#F2C879",
         error: "#FF8A8A",
         orange: "#F2A65A",
-        logo_fg: "#1A120A",
         focus: "#6FD6E8",
     },
     // «Уголь»: нейтральный тёмно-серый.
@@ -190,7 +186,6 @@ const DARK_PALETTES: &[DarkPalette] = &[
         warn: "#E9B65C",
         error: "#F07C7C",
         orange: "#E9974A",
-        logo_fg: "#1A120A",
         focus: "#9BA7C7",
     },
 ];
@@ -217,7 +212,7 @@ notebook > header > tabs > tab,
 }
 
 /* ============================================================
-   Шапка окна: фирменный знак, действие, поиск и меню
+   Шапка окна: фирменный знак, название и меню
    ============================================================ */
 headerbar.remotix-header {
     box-shadow: none;
@@ -237,14 +232,6 @@ headerbar.remotix-header menubutton > button {
 .remotix-brand {
     padding: 0 4px 0 2px;
 }
-.remotix-logo-mark {
-    background-color: #F0883E;
-    color: #1A120A;
-    font-weight: 800;
-    font-size: 1.0em;
-    border-radius: 8px;
-    padding: 0;
-}
 .remotix-brand-title {
     font-weight: 800;
     font-size: 1.12em;
@@ -256,9 +243,6 @@ headerbar.remotix-header menubutton > button {
     border-radius: 999px;
     background-color: alpha(@theme_fg_color, 0.08);
     opacity: 0.72;
-}
-.remotix-new-profile {
-    font-weight: 700;
 }
 .remotix-search {
     border-radius: 999px;
@@ -592,34 +576,14 @@ popover > contents {
     padding: 14px 18px;
     font-size: 1.02em;
 }
-/* Плавающая панель управления сессией: тёмная стеклянная «пилюля». */
-.remotix-rdp-toolbar {
-    background-color: alpha(#131418, 0.88);
-    border: 1px solid alpha(#ffffff, 0.12);
-    border-radius: 14px;
-    padding: 6px;
-    box-shadow: 0 8px 24px alpha(#000000, 0.35);
-}
-.remotix-rdp-toolbar button {
-    padding: 4px 10px;
-    border-radius: 9px;
-    color: #ECEDF0;
-    background-color: alpha(#ffffff, 0.08);
-    border: 1px solid alpha(#ffffff, 0.08);
-}
-.remotix-rdp-toolbar button:hover {
-    background-color: alpha(#ffffff, 0.16);
-}
-.remotix-rdp-toolbar button:active {
-    background-color: alpha(#ffffff, 0.24);
-}
+/* Компактный индикатор скорости и кадров в левом верхнем углу RDP. */
 .remotix-rdp-quality {
-    background-color: alpha(#000000, 0.50);
-    border: 1px solid alpha(#ffffff, 0.08);
+    background-color: alpha(#000000, 0.42);
+    border: 1px solid alpha(#ffffff, 0.06);
     color: #E6EDF3;
     border-radius: 999px;
-    padding: 4px 10px;
-    font-size: 0.85em;
+    padding: 2px 7px;
+    font-size: 0.68em;
     font-weight: 600;
 }
 .remotix-rdp-quality-good {
@@ -689,10 +653,6 @@ const DARK_TEMPLATE: &str = r#"
 .remotix-theme-__ID__ headerbar.remotix-header menubutton > button:hover {
     background-color: __HOVER__;
     color: __TEXT__;
-}
-.remotix-theme-__ID__ .remotix-logo-mark {
-    background-color: __ORANGE__;
-    color: __LOGO_FG__;
 }
 .remotix-theme-__ID__ .remotix-brand-title {
     color: __TEXT__;
@@ -1128,21 +1088,6 @@ const DARK_TEMPLATE: &str = r#"
 .remotix-theme-__ID__ .remotix-pane-path {
     color: __TEXT__;
 }
-
-/* Панель управления RDP всегда тёмная: она лежит поверх удалённого экрана. */
-.remotix-theme-__ID__ .remotix-rdp-toolbar button {
-    background-color: alpha(#ffffff, 0.08);
-    border: 1px solid alpha(#ffffff, 0.08);
-    color: #ECEDF0;
-}
-.remotix-theme-__ID__ .remotix-rdp-toolbar button:hover {
-    background-color: alpha(#ffffff, 0.16);
-    color: #FFFFFF;
-}
-.remotix-theme-__ID__ .remotix-rdp-toolbar button:active {
-    background-color: alpha(#ffffff, 0.24);
-    color: #FFFFFF;
-}
 "#;
 
 /// Собирает полную таблицу стилей: общую часть и все тёмные палитры.
@@ -1169,7 +1114,6 @@ fn build_stylesheet() -> String {
             ("__ACCENT__", palette.accent),
             ("__SELECTED__", palette.selected),
             ("__ORANGE__", palette.orange),
-            ("__LOGO_FG__", palette.logo_fg),
             ("__ERROR__", palette.error),
             ("__FOCUS__", palette.focus),
             ("__WARN__", palette.warn),
