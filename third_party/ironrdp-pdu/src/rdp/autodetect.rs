@@ -384,8 +384,9 @@ impl<'de> Decode<'de> for AutoDetectRequest {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_size!(in: src, size: HEADER_MIN_SIZE);
 
-        // headerLength consumed but not validated — the requestType determines the layout.
-        let _header_length = src.read_u8();
+        // The requestType determines the layout; headerLength tells whether a
+        // variable payload block follows.
+        let header_length = src.read_u8();
 
         let header_type_id = src.read_u8();
 
@@ -422,16 +423,26 @@ impl<'de> Decode<'de> for AutoDetectRequest {
             }
 
             BW_STOP_CONNECT_TIME => {
-                // Connect-time stop has payloadLength + payload.
-                ensure_size!(in: src, size: 2);
-                let payload_length = src.read_u16();
-                ensure_size!(in: src, size: usize::from(payload_length));
-                let payload = src.read_slice(usize::from(payload_length)).to_vec();
-                Ok(Self::BandwidthMeasureStop {
-                    sequence_number,
-                    request_type,
-                    payload: Some(payload),
-                })
+                // Connect-time stop may omit its optional payload
+                // ([MS-RDPBCGR] 2.2.14.1.4): headerLength 8 carries
+                // payloadLength + payload, headerLength 6 carries neither.
+                if header_length >= 8 {
+                    ensure_size!(in: src, size: 2);
+                    let payload_length = src.read_u16();
+                    ensure_size!(in: src, size: usize::from(payload_length));
+                    let payload = src.read_slice(usize::from(payload_length)).to_vec();
+                    Ok(Self::BandwidthMeasureStop {
+                        sequence_number,
+                        request_type,
+                        payload: Some(payload),
+                    })
+                } else {
+                    Ok(Self::BandwidthMeasureStop {
+                        sequence_number,
+                        request_type,
+                        payload: None,
+                    })
+                }
             }
 
             BW_STOP_RELIABLE_UDP | BW_STOP_LOSSY_UDP => Ok(Self::BandwidthMeasureStop {

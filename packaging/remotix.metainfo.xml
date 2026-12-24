@@ -56,6 +56,17 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="1.14.1" date="2026-12-24">
+      <description>
+        <p>Исправлено подключение RDP к GNOME Remote Desktop в РЕД ОС и FreeRDP-совместимым серверам: AutoDetect и измерение полосы пропускания на message channel обрабатываются на всех этапах подключения.</p>
+        <ul>
+          <li>RDP: AutoDetect (RTT, Start, Payload, Stop) на message channel обрабатывается коннектором во всех фазах подключения</li>
+          <li>RDP: на Stop всегда отправляется обязательный Bandwidth Measure Results, включая Stop без Payload</li>
+          <li>RDP: Stop без Payload декодируется в ironrdp-pdu 0.11.1, восстановлен заголовок AutoDetect в RC4</li>
+          <li>Безопасность: IronRDP-only, RC4 только явно, TLS-проверка и ограничения передачи сеанса сохранены</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.14.0" date="2026-12-23">
       <description>
         <p>Надёжное подключение RDP к РЕД ОС и xrdp, передача сеанса после NLA, новый логотип и компактный интерфейс удалённой сессии.</p>

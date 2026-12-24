@@ -10,9 +10,9 @@
 ## Проект
 - github.com/flytimopheev-sketch/remotix (MIT, ветка main).
 - Клиент удалённого доступа для РЕД ОС: SSH, RDP, SFTP, VNC. Rust + GTK4, офлайн.
-- Последний опубликованный релиз: **v1.13.0** (17.12.2026, коммит
-  `c6a51fb6`), RPM прикреплены к GitHub Release; CI — success. Готовится
-  **v1.14.0** (23.12.2026).
+- Последний опубликованный релиз: **v1.14.0** (23.12.2026, коммит
+  `b901bb45`), RPM прикреплены к GitHub Release; CI — success. Готовится
+  **v1.14.1** (24.12.2026).
 - В 1.10.0 вошли: `d4bbe314` (RDP-мышь/RC4-подсказка/автологин, SFTP-вход),
   `e8352519` (импорт `~/.ssh/config`: ProxyJump, keepalive, forwards; поля
   профиля), `3dbe28b3` (переадресация L/R/D + SOCKS5, автопереподключение,
@@ -44,7 +44,13 @@
   чистая шапка без кнопки «Новый профиль» и поиска, компактный RDP-индикатор
   только со скоростью и кадрами/с, удаление панели и `Ctrl+Alt+Del`.
   Локальные fmt/clippy/тесты, cargo deny, live-smoke xrdp и проверка
-  скриншотов пройдены; тег `v1.14.0` и GitHub Release — после зелёного CI.
+  скриншотов пройдены; тег `v1.14.0` и GitHub Release опубликованы, CI зелёный.
+- **v1.14.1** (24.12.2026) — исправление RDP к GNOME Remote Desktop в РЕД ОС и
+  FreeRDP-совместимым серверам: AutoDetect на message channel обрабатывается
+  коннектором во всех фазах подключения, включая обязательный
+  `BandwidthMeasureResults` на `BW_STOP_CONNECT_TIME`; Stop без payload
+  декодируется в `ironrdp-pdu`. Локальные fmt/clippy/тесты и live-smoke xrdp
+  пройдены; тег `v1.14.1` и GitHub Release — после зелёного CI.
 
 ## Стек
 - Rust 1.94+ + gtk4-rs (`v4_4`, совместимость с GTK 4.4/EL9 4.6); рендер cairo
@@ -91,9 +97,10 @@
     WouldBlock — не ошибка, остаток уходит на следующем шаге.
   - finalize_connection (1.14.0) — блокирующее завершение подключения:
     для TLS/NLA и handover перехватывает служебные PDU лицензирования
-    (connect-time AutoDetect, Server Redirection, Deactivate All, Set Error
-    Info, heartbeat), отвечает AutoDetectResponder (RTT + bandwidth Stop) и
-    возвращает Redirect для цепочки передачи; legacy RC4 идёт без перехвата.
+    (Server Redirection, Deactivate All, Set Error Info, heartbeat);
+    message-channel AutoDetect передаётся коннектору, внешний
+    AutoDetectResponder отвечает только на запросы вне канала сообщений на
+    этапе лицензирования; legacy RC4 идёт без перехвата.
   - src/protocols/rdp/redirect.rs — разбор ServerRedirection (обычный и
     версионный Share Control 0x001A), Client Handover после NLA (не более
     MAX_HANDOVERS=2, только same-computer), RDSTLS с одноразовыми кредами и
@@ -115,7 +122,13 @@
 - third_party/ironrdp-connector/src/connection.rs — `create_gcc_blocks` всегда
   выставляет `SUPPORT_DYN_VC_GFX_PROTOCOL`; с 1.14.0 `with_cluster_data`
   (ClientClusterData), `activation_factory` с `password_free_config`,
-  `encode_autodetect_response`, обработка AutoDetect в ConnectTimeAutoDetection.
+  `encode_autodetect_response`; с 1.14.1 message-channel demux в начале
+  `ClientConnector::step` для ConnectTimeAutoDetection/LicensingExchange/
+  CapabilitiesExchange/ConnectionFinalization, общее окно Bandwidth Measure
+  (`connect_time_bw_started_at`/`connect_time_bw_bytes`), обязательный
+  `BandwidthMeasureResults` на `BW_STOP_CONNECT_TIME` (≥1 мс, Stop без Start),
+  игнорирование посторонних PDU канала и восстановление встроенного
+  `BasicSecurityHeader` для расшифрованного RC4 `AUTODETECT_REQ`.
 - src/ui/theme.rs — общий BASE_STYLE + генератор тёмных палитр
   (DARK_TEMPLATE/DARK_PALETTES: graphite/cosmic/ocean/carbon), светлая тема
   наследует системные цвета; `DEFAULT_THEME = "graphite"`, старая тема `dark`
@@ -287,15 +300,22 @@
     `PinnedCertificateVerifier` принимает только точный SHA-256 сертификата
     цели из PDU (проверка подписи handshake — crypto provider rustls). Фабрика
     реактивации хранит конфиг без пароля (`password_free_config`).
-27. **Лицензирование RDP и AutoDetect (1.14.0).** `finalize_connection` —
+27. **Лицензирование RDP и AutoDetect (1.14.0–1.14.1).** `finalize_connection` —
     собственный блокирующий цикл поверх `ClientConnector::step`: для TLS/NLA и
-    handover перехватывает stray PDU (connect-time AutoDetect, RTT/bandwidth
-    Stop, Deactivate All, Set Error Info, Server Redirection, heartbeat) до
-    передачи коннектору; `AutoDetectResponder` и
-    `ClientConnector::encode_autodetect_response` отвечают на RTT и Stop, для
-    legacy RC4 перехват выключен. `Set Error Info` показывается текстом,
-    Deactivate All запускает реактивацию, перенаправление — handover или
-    отказ. Это устраняет «сервер закрыл соединение» на xrdp/FreeRDP.
+    handover перехватывает stray PDU (Deactivate All, Set Error Info,
+    Server Redirection, heartbeat, AutoDetect вне message channel);
+    message-channel AutoDetect обрабатывает коннектор в начале каждого шага
+    (`ConnectTimeAutoDetection`, `LicensingExchange`, `CapabilitiesExchange`,
+    `ConnectionFinalization`) с общим окном Bandwidth Measure; на
+    `BW_STOP_CONNECT_TIME` всегда отправляется `BandwidthMeasureResults` с
+    интервалом ≥1 мс, Payload/Stop считают 8-байтный Auto-Detect header, Stop
+    без Payload декодируется в `ironrdp-pdu 0.11.1`, посторонние PDU канала
+    игнорируются без смены фазы. `AutoDetectResponder` и
+    `ClientConnector::encode_autodetect_response` остаются для запросов вне
+    канала; для legacy RC4 перехват выключен. `Set Error Info` показывается
+    текстом, Deactivate All запускает реактивацию, перенаправление — handover
+    или отказ. Это устраняет «сервер закрыл соединение» и зависание на
+    измерении полосы в xrdp/FreeRDP/GNOME Remote Desktop.
 28. **Реактивация RDP (1.14.0).** Неблокирующая:
     `ConnectionActivationSequence::create()` из сохранённой factory
     продвигается в `run()` по таймеру/готовности сокета; новые PDU
@@ -461,6 +481,41 @@
   xrdp в контейнере без рабочего стола; handover/RDSTLS и реальный EGFX
   требуют целевого стенда.
 
+## Журнал 24.12.2026
+- Выпуск 1.14.1 (исправление подключения к GNOME Remote Desktop в РЕД ОС):
+  - `third_party/ironrdp-connector/src/connection.rs`: message-channel demux
+    в начале `ClientConnector::step` для `ConnectTimeAutoDetection`,
+    `LicensingExchange`, `CapabilitiesExchange`, `ConnectionFinalization`;
+    RTT/Start/Payload/Stop обрабатываются во всех фазах, поля
+    `connect_time_bw_started_at`/`connect_time_bw_bytes` общие для подключения,
+    Payload/Stop считают 8-байтный Auto-Detect header, Stop всегда получает
+    `BandwidthMeasureResults` (≥1 мс, orphan Stop — 1 мс), посторонние PDU
+    message channel игнорируются без смены фазы; для расшифрованного RC4
+    `AUTODETECT_REQ` восстановлен встроенный `BasicSecurityHeader`.
+  - `third_party/ironrdp-pdu/src/rdp/autodetect.rs`: `BW_STOP_CONNECT_TIME`
+    с `headerLength == 6` декодируется как Stop без payload.
+  - `src/protocols/rdp.rs`: AutoDetect на message channel передаётся
+    коннектору; внешний `AutoDetectResponder` — только для запросов вне канала;
+    добавлен регрессионный тест
+    `connector_answers_message_channel_autodetect_in_every_phase`.
+  - Версия 1.14.1 в `Cargo.toml`/`Cargo.lock`/`remotix.spec`/README/metainfo;
+    CHANGELOG и CONTEXT обновлены; `vendor/` и `vendor.tar.zst` не менялись.
+- Локальный quality gate (24.12.2026): `cargo fmt --check`, `cargo clippy
+  --locked --all-targets -- -D warnings`, `cargo deny check`
+  (advisories/bans/licenses/sources ok, офлайн-предупреждения про yanked
+  ожидаемы), регрессионный тест и live legacy xrdp
+  `connects_with_standard_rdp_security -- --ignored` проходят. Полный
+  `cargo test --locked` с остановленным тестовым прокси 127.0.0.1:3389 (как в
+  CI): 393 passed, 8 ignored + интеграционные `rdp_bitmap_padding` 1/1,
+  `rdpsec` 8/8. При поднятом локальном xrdp два live-теста
+  (`connects_and_receives_frame`, `full_refresh_request_is_accepted_by_server`)
+  падают только на самоподписанном сертификате xrdp с `CA:TRUE`
+  (`CAUsedAsEndEntity`); временная проверка с `ignore_certificate` подтвердила
+  TLS-подключение и получение кадра, правки теста откачены. Это ограничение
+  тестового сертификата, не кода; живой РЕД ОС с GNOME Remote Desktop
+  недоступен. Тестовый прокси на 3389 после проверки остановлен.
+- CI и GitHub Release для тега `v1.14.1` — проверить после push.
+
 ## Статус задач
 - [x] 1.9.1: убран TS_SECURITY_HEADER + строгий тест. CI зелёный, релиз опубликован.
 - [x] NLA pubKeyAuth (a0b2822cf): ключ берётся из сертификата сервера.
@@ -487,8 +542,14 @@
 - [x] 1.14.0 (23.12.2026): RDP handover/RDSTLS после NLA, Deactivation–
       Reactivation, перехват служебных PDU лицензирования и AutoDetect,
       новый логотип/шапка без кнопки и поиска, компактный RDP-индикатор,
-      удаление панели и Ctrl+Alt+Del. Тег v1.14.0 и GitHub Release — после
-      зелёного CI.
+      удаление панели и Ctrl+Alt+Del. Тег v1.14.0 и GitHub Release
+      опубликованы, CI зелёный.
+- [x] 1.14.1 (24.12.2026): RDP к GNOME Remote Desktop в РЕД ОС — AutoDetect
+      на message channel во всех фазах коннектора, общее окно Bandwidth
+      Measure, обязательный `BandwidthMeasureResults` на Stop, Stop без
+      Payload в `ironrdp-pdu`, восстановление `BasicSecurityHeader` для RC4
+      AutoDetect. Локальные проверки пройдены; тег v1.14.1 и GitHub Release —
+      после зелёного CI.
 - [ ] Живая проверка RDP на Windows Server: EGFX-поток, лаги, правая
       кнопка/двойной клик, доменный администратор, RDPDR-диск и печать.
       В среде агента Windows-хоста и РЕД ОС нет; протокол покрыт
@@ -576,6 +637,18 @@
 - Новые rdpdr/rdpsnd используют edition 2024 и заявляют rust-version 1.88;
   фактическая сборка проверена на Rust 1.99.1 (EL9 CI использует свой rustc).
 - FreeRDP по-прежнему не используется; RDP остаётся на IronRDP.
+
+## Ограничения 1.14.1
+- Реального хоста РЕД ОС / GNOME Remote Desktop в среде агента нет:
+  message-channel AutoDetect, Stop без Payload, окно Bandwidth Measure и ответ
+  `BandwidthMeasureResults` подтверждены детерминированным регрессионным тестом
+  `connector_answers_message_channel_autodetect_in_every_phase` и синтетикой;
+  живой xrdp smoke проверяет только TLS-подключение/интерфейс, не GNOME RD.
+- Локальные live xrdp-тесты `connects_and_receives_frame` и
+  `full_refresh_request_is_accepted_by_server` при поднятом xrdp в этой среде
+  падают на самоподписанном сертификате xrdp с `CA:TRUE`
+  (`CAUsedAsEndEntity`); это ограничение тестового сертификата, а не кода.
+  `connects_with_standard_rdp_security` (legacy RC4) проходит.
 
 ## Ограничения 1.14.0
 - Реальных хостов РЕД ОС с GNOME Remote Desktop, Windows Server и xrdp с EGFX

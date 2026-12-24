@@ -2,9 +2,10 @@ use core::mem;
 use core::net::SocketAddr;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use ironrdp_core::{Encode, WriteBuf, decode, encode_vec};
-use ironrdp_pdu::rdp::headers::BASIC_SECURITY_HEADER_SIZE;
+use ironrdp_pdu::rdp::headers::{BASIC_SECURITY_HEADER_SIZE, BasicSecurityHeaderFlags};
 use ironrdp_pdu::rdpsec::{
     RdpSecurity, SEC_CLIENT_RANDOM, SEC_ENCRYPT, SEC_INFO_PKT, SEC_LICENSE_ENCRYPT_SC, SEC_LICENSE_PKT,
     SharedSecurity, encrypt_client_random, server_public_key_der,
@@ -24,6 +25,22 @@ use crate::{
     Config, ConnectorError, ConnectorErrorExt as _, ConnectorErrorKind, ConnectorResult, DesktopSize,
     NegotiationFailure, Sequence, State, Written, custom_err, encode_x224_packet, general_err, reason_err,
 };
+
+/// Size of the Basic Security Header carried by a connect-time Auto-Detect
+/// payload when its type bits have not been moved into a Standard RDP Security
+/// envelope. It is still part of the bandwidth byte count ([MS-RDPBCGR]
+/// 2.2.14.1.3 / 2.2.14.1.4).
+const AUTO_DETECT_HEADER_LEN: u32 = 8;
+/// A bandwidth measurement window shorter than 1 ms is reported as 1 ms.
+const UNMEASURABLE_INTERVAL_MS: u32 = 1;
+
+/// Length counted towards a connect-time bandwidth measurement: the payload
+/// itself plus the 8-byte Auto-Detect header ([MS-RDPBCGR] 3.2.5.14).
+fn counted_len(payload_len: usize) -> u32 {
+    u32::try_from(payload_len)
+        .unwrap_or(u32::MAX)
+        .saturating_add(AUTO_DETECT_HEADER_LEN)
+}
 
 #[derive(Debug)]
 pub struct ConnectionResult {
@@ -162,6 +179,13 @@ pub struct ClientConnector {
     /// every S2C PDU decrypted before the state machine sees it; the handle
     /// also crosses into the [`ConnectionResult`].
     security: Option<SharedSecurity>,
+    /// When the current connect-time bandwidth measurement started
+    /// ([MS-RDPBCGR] 2.2.14.1.2). Kept across phases because the server may
+    /// send the Payload/Stop PDUs after licensing or capability exchange.
+    connect_time_bw_started_at: Option<Instant>,
+    /// Bytes measured in the current connect-time bandwidth window,
+    /// including the 8-byte Auto-Detect header for Payload/Stop PDUs.
+    connect_time_bw_bytes: u32,
 }
 
 impl ClientConnector {
@@ -175,6 +199,8 @@ impl ClientConnector {
             message_channel_id: None,
             server_security: None,
             security: None,
+            connect_time_bw_started_at: None,
+            connect_time_bw_bytes: 0,
         }
     }
 
@@ -322,6 +348,27 @@ impl Sequence for ClientConnector {
         // onwards is decrypted here.
         let decrypted_input = self.decrypt_s2c_input(input)?;
         let input = decrypted_input.as_ref();
+
+        // A PDU on the message channel is never a PDU these phases wait for on
+        // the I/O channel (a licensing PDU or a Share Control PDU). Connect-time
+        // Auto-Detection may run before licensing, during licensing, or while
+        // capabilities/finalization are exchanged ([MS-RDPBCGR] 3.2.5.14):
+        // demux by MCS channel first, answer Auto-Detect requests, and ignore
+        // unrelated message-channel PDUs without disturbing the phase.
+        let phase_user_channel_id = match &self.state {
+            ClientConnectorState::ConnectTimeAutoDetection { user_channel_id, .. }
+            | ClientConnectorState::LicensingExchange { user_channel_id, .. } => Some(*user_channel_id),
+            ClientConnectorState::CapabilitiesExchange { connection_activation }
+            | ClientConnectorState::ConnectionFinalization { connection_activation } => {
+                Some(connection_activation.user_channel_id())
+            }
+            _ => None,
+        };
+        if let Some(user_channel_id) = phase_user_channel_id {
+            if let Some(ctx) = self.message_channel_pdu(input) {
+                return self.step_message_channel_pdu(ctx, user_channel_id, output);
+            }
+        }
 
         let (written, next_state) = match mem::take(&mut self.state) {
             // Invalid state
@@ -658,104 +705,48 @@ impl Sequence for ClientConnector {
             }
 
             //== Optional Connect-Time Auto-Detection ==//
-            // NOTE: IronRDP is not expecting the Auto-Detect Request PDU from server.
+            // NOTE: Message-channel Auto-Detect requests have already been
+            // handled before the match; anything reaching this arm is the first
+            // PDU on the I/O channel and starts the licensing exchange.
             ClientConnectorState::ConnectTimeAutoDetection {
                 io_channel_id,
                 user_channel_id,
             } => {
-                // The server may run Optional Connect-Time Auto-Detection on the
-                // message channel before licensing ([MS-RDPBCGR] 1.3.8). When a
-                // message channel was negotiated we wait for a PDU here and demux
-                // by MCS channel: a PDU on the message channel is never a licensing
-                // PDU, so it must not be handed to the licensing sequence. An
-                // auto-detect request is answered and we keep listening; any other
-                // message-channel PDU is not ours to act on in this phase and is
-                // ignored. The first PDU that is not on the message channel (the
-                // licensing PDU on the I/O channel) ends the phase. Without a
-                // message channel nothing is read and we go straight to licensing,
-                // as before.
-                // Decode the inbound PDU once and demux on the MCS channel.
-                let message_channel_pdu = self.message_channel_id.and_then(|message_channel_id| {
-                    let mcs = decode::<X224<mcs::McsMessage<'_>>>(input).ok()?;
-                    match mcs.0 {
-                        mcs::McsMessage::SendDataIndication(data) if data.channel_id == message_channel_id => {
-                            Some((message_channel_id, data))
+                let mut license_exchange = LicenseExchangeSequence::new(
+                    io_channel_id,
+                    self.config.credentials.username().unwrap_or("").to_owned(),
+                    self.config.domain.clone(),
+                    self.config.hardware_id.unwrap_or_default(),
+                    self.config
+                        .license_cache
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(NoopLicenseCache)),
+                );
+                license_exchange.security = self.security.clone();
+                license_exchange.server_public_key = self.server_security.as_ref().and_then(|server_security| {
+                    if server_security.server_cert.is_empty() {
+                        return None;
+                    }
+                    match server_public_key_der(&server_security.server_cert) {
+                        Ok(public_key) => Some(public_key),
+                        Err(error) => {
+                            debug!(?error, "unable to extract fallback RDP license public key");
+                            None
                         }
-                        _ => None,
                     }
                 });
 
-                if let Some((message_channel_id, data)) = message_channel_pdu {
-                    if let Ok(autodetect) = decode::<rdp::autodetect::AutoDetectReqPdu>(&data.user_data) {
-                        let written = self.respond_to_connect_time_autodetect(
-                            autodetect.request,
-                            io_channel_id,
-                            message_channel_id,
-                            user_channel_id,
-                            output,
-                        )?;
-                        (
-                            written,
-                            ClientConnectorState::ConnectTimeAutoDetection {
-                                io_channel_id,
-                                user_channel_id,
-                            },
-                        )
-                    } else {
-                        // A message-channel PDU we do not handle in this phase (per the
-                        // canonical sequence multitransport bootstrap is Phase 8 and
-                        // heartbeat is post-connection, both after licensing). Ignore it
-                        // and keep listening rather than decoding it as a licensing PDU.
-                        (
-                            Written::Nothing,
-                            ClientConnectorState::ConnectTimeAutoDetection {
-                                io_channel_id,
-                                user_channel_id,
-                            },
-                        )
-                    }
+                if self.message_channel_id.is_some() {
+                    advance_licensing_exchange(license_exchange, io_channel_id, user_channel_id, input, output)?
                 } else {
-                    let mut license_exchange = LicenseExchangeSequence::new(
-                        io_channel_id,
-                        self.config.credentials.username().unwrap_or("").to_owned(),
-                        self.config.domain.clone(),
-                        self.config.hardware_id.unwrap_or_default(),
-                        self.config
-                            .license_cache
-                            .clone()
-                            .unwrap_or_else(|| Arc::new(NoopLicenseCache)),
-                    );
-                    license_exchange.security = self.security.clone();
-                    license_exchange.server_public_key = self.server_security.as_ref().and_then(|server_security| {
-                        if server_security.server_cert.is_empty() {
-                            return None;
-                        }
-                        match server_public_key_der(&server_security.server_cert) {
-                            Ok(public_key) => Some(public_key),
-                            Err(error) => {
-                                debug!(?error, "unable to extract fallback RDP license public key");
-                                None
-                            }
-                        }
-                    });
-                    // If a PDU was read (message channel present) it is the first
-                    // licensing PDU; advance the licensing sequence with it now,
-                    // through the same helper the LicensingExchange state uses, so
-                    // the terminal-state transition lives in one place. Otherwise
-                    // nothing was read and the licensing sequence runs from its
-                    // first step when the next PDU arrives.
-                    if self.message_channel_id.is_some() {
-                        advance_licensing_exchange(license_exchange, io_channel_id, user_channel_id, input, output)?
-                    } else {
-                        (
-                            Written::Nothing,
-                            ClientConnectorState::LicensingExchange {
-                                io_channel_id,
-                                user_channel_id,
-                                license_exchange,
-                            },
-                        )
-                    }
+                    (
+                        Written::Nothing,
+                        ClientConnectorState::LicensingExchange {
+                            io_channel_id,
+                            user_channel_id,
+                            license_exchange,
+                        },
+                    )
                 }
             }
 
@@ -987,6 +978,9 @@ impl ClientConnector {
     ///
     /// - `SEC_ENCRYPT`: RC4 ciphertext behind a MAC; verified and decrypted
     ///   with keystream resynchronisation (`RdpSecurity::decrypt_checked`).
+    ///   License and Auto-Detect packets move their embedded security-header
+    ///   type bits into the envelope flags; restore the 4-byte header so the
+    ///   canonical plaintext decoder sees the full PDU.
     /// - `SEC_LICENSE_PKT` without `SEC_ENCRYPT`: an observed quirk — license
     ///   PDUs travel plaintext with the legacy flag variant (0x8080) in their
     ///   own embedded security header and no envelope at all; the frame passes
@@ -1024,6 +1018,17 @@ impl ClientConnector {
                     // LicensePdu decoder sees the canonical plaintext shape.
                     let mut framed = Vec::with_capacity(BASIC_SECURITY_HEADER_SIZE + plain.len());
                     framed.extend_from_slice(&SEC_LICENSE_PKT.to_le_bytes());
+                    framed.extend_from_slice(&0u16.to_le_bytes());
+                    framed.extend_from_slice(&plain);
+                    framed
+                } else if flags & BasicSecurityHeaderFlags::AUTODETECT_REQ.bits() != 0 {
+                    // Same dissolution for an encrypted connect-time Auto-Detect
+                    // Request: the AUTODETECT_REQ type bit is carried by the
+                    // envelope, while the decrypted body starts with the
+                    // Auto-Detect header. Restore the Basic Security Header so
+                    // AutoDetectReqPdu decoding works identically to plaintext.
+                    let mut framed = Vec::with_capacity(BASIC_SECURITY_HEADER_SIZE + plain.len());
+                    framed.extend_from_slice(&BasicSecurityHeaderFlags::AUTODETECT_REQ.bits().to_le_bytes());
                     framed.extend_from_slice(&0u16.to_le_bytes());
                     framed.extend_from_slice(&plain);
                     framed
@@ -1120,17 +1125,77 @@ impl ClientConnector {
         Written::from_size(written)
     }
 
+    /// Returns the decoded MCS Send Data Indication when `input` is a PDU on
+    /// the negotiated message channel.
+    fn message_channel_pdu<'a>(&self, input: &'a [u8]) -> Option<mcs::SendDataIndicationCtx<'a>> {
+        let message_channel_id = self.message_channel_id?;
+        let ctx = mcs::decode_send_data_indication(input).ok()?;
+        (ctx.channel_id == message_channel_id).then_some(ctx)
+    }
+
+    /// Handles a PDU that arrived on the message channel while a phase waiting
+    /// for its PDU on the I/O channel is current. The phase stays as it is and
+    /// keeps waiting for that PDU.
+    fn step_message_channel_pdu(
+        &mut self,
+        ctx: mcs::SendDataIndicationCtx<'_>,
+        user_channel_id: u16,
+        output: &mut WriteBuf,
+    ) -> ConnectorResult<Written> {
+        let io_channel_id = match &self.state {
+            ClientConnectorState::ConnectTimeAutoDetection { io_channel_id, .. }
+            | ClientConnectorState::LicensingExchange { io_channel_id, .. } => *io_channel_id,
+            ClientConnectorState::CapabilitiesExchange { connection_activation }
+            | ClientConnectorState::ConnectionFinalization { connection_activation } => {
+                connection_activation.io_channel_id()
+            }
+            _ => return Ok(Written::Nothing),
+        };
+
+        if let Some(request) = auto_detect_request(ctx.user_data) {
+            debug!(
+                ?request,
+                phase = self.state.name(),
+                "Answering a connect-time Auto-Detect Request on the message channel"
+            );
+            self.respond_to_connect_time_autodetect(
+                request,
+                io_channel_id,
+                ctx.channel_id,
+                user_channel_id,
+                output,
+            )
+        } else {
+            debug!(
+                phase = self.state.name(),
+                channel_id = ctx.channel_id,
+                len = ctx.user_data.len(),
+                "Ignoring a non-Auto-Detect PDU on the message channel"
+            );
+            Ok(Written::Nothing)
+        }
+    }
+
     /// Reply to a connect-time Auto-Detect Request, securing the response when
     /// the Standard RDP Security cryptor is armed.
+    ///
+    /// RTT requests are answered immediately. Bandwidth Start opens a
+    /// measurement window, Payload PDUs add to its byte count, and the
+    /// connect-time Stop must be answered with Bandwidth Measure Results:
+    /// FreeRDP-based servers (GNOME Remote Desktop) wait for that reply before
+    /// proceeding to licensing ([MS-RDPBCGR] 2.2.14.1.4, 3.2.5.14).
     fn respond_to_connect_time_autodetect(
-        &self,
+        &mut self,
         request: rdp::autodetect::AutoDetectRequest,
         io_channel_id: u16,
         message_channel_id: u16,
         user_channel_id: u16,
         output: &mut WriteBuf,
     ) -> ConnectorResult<Written> {
-        use ironrdp_pdu::rdp::autodetect::{AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu};
+        use ironrdp_pdu::rdp::autodetect::{
+            AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu, BW_RESULTS_CONNECT_TIME,
+            BW_START_CONNECT_TIME, BW_STOP_CONNECT_TIME,
+        };
 
         match request {
             AutoDetectRequest::RttRequest { sequence_number, .. } => {
@@ -1145,13 +1210,107 @@ impl ClientConnector {
                 )?;
                 Written::from_size(written)
             }
-            // Only RTT is answered at connect time. A connect-time Bandwidth Measure
-            // Stop ([MS-RDPBCGR] 2.2.14.1.4) is defined to warrant a Bandwidth Measure
-            // Results reply, and the Network Characteristics Result is informational.
-            // We deliberately send neither: connect-time auto-detect is informational
-            // and the server proceeds to licensing whether or not it receives them, so
-            // skipping them does not stall the sequence.
+            // Start opens the measurement window ([MS-RDPBCGR] 2.2.14.1.2);
+            // no reply is due. Only the connect-time variant belongs to this
+            // exchange.
+            AutoDetectRequest::BandwidthMeasureStart {
+                request_type: BW_START_CONNECT_TIME,
+                ..
+            } => {
+                self.connect_time_bw_started_at = Some(Instant::now());
+                self.connect_time_bw_bytes = 0;
+                Ok(Written::Nothing)
+            }
+            AutoDetectRequest::BandwidthMeasureStart { request_type, .. } => {
+                debug!(
+                    request_type,
+                    "Ignoring a non-connect-time Bandwidth Measure Start"
+                );
+                Ok(Written::Nothing)
+            }
+            // Payload PDUs are counted only while a connect-time window is
+            // open. Their 8-byte Auto-Detect header is part of the measurement.
+            AutoDetectRequest::BandwidthMeasurePayload { payload, .. } => {
+                if self.connect_time_bw_started_at.is_some() {
+                    self.connect_time_bw_bytes = self
+                        .connect_time_bw_bytes
+                        .saturating_add(counted_len(payload.len()));
+                } else {
+                    debug!("Ignoring a Bandwidth Measure Payload without a connect-time Start");
+                }
+                Ok(Written::Nothing)
+            }
+            // Stop closes the window and is answered with the measured time and
+            // bytes ([MS-RDPBCGR] 2.2.14.1.4). Closing without an open window is
+            // answered with the minimum interval, mirroring FreeRDP.
+            AutoDetectRequest::BandwidthMeasureStop {
+                sequence_number,
+                request_type: BW_STOP_CONNECT_TIME,
+                payload,
+            } => {
+                let stop_bytes = payload.as_ref().map_or(0, |p| counted_len(p.len()));
+                let (time_delta_ms, byte_count) = match self.connect_time_bw_started_at.take() {
+                    Some(started_at) => {
+                        let measured_ms =
+                            u32::try_from(started_at.elapsed().as_millis()).unwrap_or(u32::MAX);
+                        (
+                            measured_ms.max(UNMEASURABLE_INTERVAL_MS),
+                            self.connect_time_bw_bytes.saturating_add(stop_bytes),
+                        )
+                    }
+                    None => (UNMEASURABLE_INTERVAL_MS, stop_bytes),
+                };
+                self.connect_time_bw_bytes = 0;
+
+                let response = AutoDetectRspPdu::new(AutoDetectResponse::BandwidthMeasureResults {
+                    sequence_number,
+                    response_type: BW_RESULTS_CONNECT_TIME,
+                    time_delta_ms,
+                    byte_count,
+                });
+                let written = self.secured_send_data_request_with_header(
+                    io_channel_id,
+                    user_channel_id,
+                    message_channel_id,
+                    ironrdp_pdu::rdpsec::SEC_AUTODETECT_RSP,
+                    &response,
+                    output,
+                )?;
+                Written::from_size(written)
+            }
+            AutoDetectRequest::BandwidthMeasureStop { request_type, .. } => {
+                warn!(
+                    request_type,
+                    "Ignoring a non-connect-time Bandwidth Measure Stop"
+                );
+                Ok(Written::Nothing)
+            }
+            // Network Characteristics Result is informational and has no
+            // connect-time reply.
             _ => Ok(Written::Nothing),
+        }
+    }
+}
+
+/// Whether `user_data` starts with a Basic Security Header carrying `flag`.
+fn security_header_contains(user_data: &[u8], flag: BasicSecurityHeaderFlags) -> bool {
+    decode::<rdp::headers::BasicSecurityHeader>(user_data)
+        .map(|header| header.flags.contains(flag))
+        .unwrap_or(false)
+}
+
+/// Decodes a connect-time Auto-Detect Request from `user_data` only when it
+/// carries the `AUTODETECT_REQ` Basic Security Header, so other message-channel
+/// PDUs are not mistaken for requests.
+fn auto_detect_request(user_data: &[u8]) -> Option<rdp::autodetect::AutoDetectRequest> {
+    if !security_header_contains(user_data, BasicSecurityHeaderFlags::AUTODETECT_REQ) {
+        return None;
+    }
+    match decode::<rdp::autodetect::AutoDetectReqPdu>(user_data) {
+        Ok(pdu) => Some(pdu.request),
+        Err(error) => {
+            warn!(?error, "Invalid connect-time Auto-Detect Request on the message channel");
+            None
         }
     }
 }
@@ -1306,7 +1465,7 @@ fn create_client_info_pdu(config: &Config, client_addr: &SocketAddr) -> rdp::Cli
         AddressFamily, ClientInfo, ClientInfoFlags, CompressionType, Credentials, ExtendedClientInfo,
         ExtendedClientOptionalInfo,
     };
-    use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
+    use ironrdp_pdu::rdp::headers::BasicSecurityHeader;
 
     let security_header = BasicSecurityHeader {
         flags: BasicSecurityHeaderFlags::INFO_PKT,

@@ -4,6 +4,51 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 проект следует [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [1.14.1] - 2026-12-24
+
+### Исправлено
+
+- **RDP к РЕД ОС / GNOME Remote Desktop: подключение больше не зависает на
+  измерении полосы пропускания.** В вендоренном `ironrdp-connector` 0.10
+  PDU канала сообщений теперь разбираются в начале каждого шага
+  (`ConnectTimeAutoDetection`, `LicensingExchange`, `CapabilitiesExchange`,
+  `ConnectionFinalization`): запросы AutoDetect (RTT, Start, Payload, Stop)
+  получают ответ на любом этапе, окно измерения общее для всего подключения
+  и сбрасывается на новом Start, а посторонние PDU канала сообщений
+  (включая heartbeat) игнорируются без смены фазы. На `BW_STOP_CONNECT_TIME`
+  всегда отправляется обязательный `BandwidthMeasureResults` с интервалом не
+  меньше 1 мс, в том числе без предшествующего Start и без Payload; это
+  устраняет ожидание сервером ответа на остановку измерения.
+- **RDP: AutoDetect без Payload и в RC4.** `ironrdp-pdu 0.11.1` корректно
+  декодирует `BW_STOP_CONNECT_TIME` с `headerLength == 6` как Stop без
+  payload, а расшифрованный connect-time `AUTODETECT_REQ` получает
+  восстановленный встроенный `BasicSecurityHeader`. В
+  `finalize_connection` message-channel AutoDetect передаётся коннектору;
+  внешний `AutoDetectResponder` остаётся только для запросов вне канала
+  сообщений на этапе лицензирования.
+- **Регрессионный тест.** `connector_answers_message_channel_autodetect_in_every_phase`
+  проверяет RTT, Start/Payload/Stop с подсчётом байтов (424), сброс окна на
+  новом Start (24 байта), Stop без Start/Payload (1 мс, 16 байт), heartbeat
+  и сохранение фазы во всех четырёх фазах подключения.
+
+### Безопасность
+
+- Реализация остаётся только на IronRDP (FreeRDP не используется); Standard
+  RDP Security (RC4) по-прежнему включается только явным разрешением, проверка
+  TLS-сертификата включена по умолчанию, а ручное доверие серверу — только
+  явным действием. Передача сеанса разрешена лишь после NLA, не более двух
+  раз на тот же компьютер и с закреплением SHA-256 сертификата цели.
+  RDPDR-диск «Remotix Home», root SFTP, буфер обмена, сниппеты, перехват
+  падений, GTK 4.4 и Rust 2021 сохранены.
+
+### Ограничения
+
+- Реального хоста РЕД ОС с GNOME Remote Desktop в среде разработки нет:
+  исправление подтверждено детерминированным регрессионным тестом коннектора
+  и синтетическими сценариями AutoDetect. Живой smoke-тест xrdp в контейнере
+  проверяет TLS-подключение и интерфейс, но не handover/RDSTLS и не реальный
+  EGFX-поток — они по-прежнему требуют проверки на целевом стенде.
+
 ## [1.14.0] - 2026-12-23
 
 ### Добавлено

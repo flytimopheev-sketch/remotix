@@ -1,5 +1,5 @@
 Name:           remotix
-Version:        1.14.0
+Version:        1.14.1
 Release:        1%{?dist}
 Summary:        Клиент удалённого доступа (RDP/SSH) для РЕД ОС
 License:        MIT
@@ -71,6 +71,14 @@ install -Dm644 LICENSE %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
 %{_datadir}/metainfo/remotix.metainfo.xml
 
 %changelog
+* Thu Dec 24 2026 Remotix Team <flytimopheev@gmail.com> - 1.14.1
+- RDP: исправлено подключение к GNOME Remote Desktop в РЕД ОС и
+  FreeRDP-совместимым серверам — AutoDetect на message channel во всех фазах
+  connector, обязательный Bandwidth Measure Results на Stop
+- RDP: Stop без Payload корректно декодируется в ironrdp-pdu 0.11.1;
+  восстановлен BasicSecurityHeader расшифрованного AutoDetect в RC4
+- Безопасность: IronRDP-only, RC4 только явным разрешением, TLS-проверка и
+  ограничения передачи сеанса сохранены; Rust 2021 и GTK 4.4 без изменений
 * Wed Dec 23 2026 Remotix Team <flytimopheev@gmail.com> - 1.14.0
 - RDP: Server Redirection + RDSTLS после NLA, до двух передач на тот же
   компьютер с закреплением сертификата цели по SHA-256

@@ -976,8 +976,9 @@ fn perform_credssp_step<S: Read + Write>(
 /// Завершает последовательность подключения IronRDP 0.10, перехватывая
 /// неожиданные PDU на этапе лицензирования (Server Redirection, Set Error Info,
 /// AutoDetect вне message channel, heartbeat), которые старый коннектор не умеет
-/// разбирать. Для NLA/TLS входящие кадры не зашифрованы; для legacy RC4
-/// перехват отключён, потому что кадры зашифрованы.
+/// разбирать. AutoDetect на message channel передаётся коннектору, чтобы окно
+/// Bandwidth Measure было единым на всех этапах. Для NLA/TLS входящие кадры не
+/// зашифрованы; для legacy RC4 перехват отключён, потому что кадры зашифрованы.
 #[allow(clippy::too_many_arguments)]
 fn finalize_connection<S: Read + Write>(
     mut connector: ironrdp_connector::ClientConnector,
@@ -1043,6 +1044,11 @@ fn finalize_connection<S: Read + Write>(
                              (Deactivate All)"
                             .to_string());
                     }
+                    // Запросы Auto-Detect на message channel обрабатывает сам
+                    // коннектор (включая LicensingExchange), чтобы состояние
+                    // Bandwidth Measure было общим для всех этапов.
+                    redirect::Stray::AutoDetect { channel, .. }
+                        if Some(channel) == connector.message_channel_id => {}
                     redirect::Stray::AutoDetect { channel, request } => {
                         if let Some(reply) = autodetect.answer(request, Instant::now()) {
                             if let (Some(io), Some(user)) = (io_channel_id, user_channel_id) {
@@ -4170,6 +4176,339 @@ mod tests {
         for n in [-100, -3, -2, 2, 3, 100] {
             let u = wheel_rotation_units(n);
             assert!((-256..=255).contains(&u), "не влезает в 9 бит: {u}");
+        }
+    }
+
+    #[derive(Debug)]
+    struct EmptyLicenseCache;
+
+    impl ironrdp_connector::LicenseCache for EmptyLicenseCache {
+        fn get_license(
+            &self,
+            _: ironrdp_pdu::rdp::server_license::LicenseInformation,
+        ) -> ironrdp_connector::ConnectorResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn store_license(
+            &self,
+            _: ironrdp_pdu::rdp::server_license::LicenseInformation,
+        ) -> ironrdp_connector::ConnectorResult<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum AutoDetectPhase {
+        ConnectTime,
+        Licensing,
+        Capabilities,
+        Finalization,
+    }
+
+    fn connector_config_for_tests() -> ironrdp_connector::Config {
+        RdpConnection::new(test_profile()).build_connector_config(
+            ironrdp_connector::Credentials::UsernamePassword {
+                username: "tester".to_string(),
+                password: "secret".to_string(),
+            },
+            None,
+            false,
+            false,
+            true,
+            false,
+        )
+    }
+
+    fn connector_in_phase(phase: AutoDetectPhase) -> ironrdp_connector::ClientConnector {
+        use ironrdp_connector::connection_activation::ConnectionActivationSequence;
+        use ironrdp_connector::{ClientConnector, ClientConnectorState};
+
+        let config = connector_config_for_tests();
+        let mut connector = ClientConnector::new(config.clone(), "127.0.0.1:3389".parse().unwrap());
+        connector.message_channel_id = Some(1002);
+        connector.state = match phase {
+            AutoDetectPhase::ConnectTime => ClientConnectorState::ConnectTimeAutoDetection {
+                io_channel_id: 1003,
+                user_channel_id: 1004,
+            },
+            AutoDetectPhase::Licensing => ClientConnectorState::LicensingExchange {
+                io_channel_id: 1003,
+                user_channel_id: 1004,
+                license_exchange: ironrdp_connector::LicenseExchangeSequence::new(
+                    1003,
+                    "tester".to_string(),
+                    None,
+                    [0; 4],
+                    Arc::new(EmptyLicenseCache),
+                ),
+            },
+            AutoDetectPhase::Capabilities => ClientConnectorState::CapabilitiesExchange {
+                connection_activation: ConnectionActivationSequence::new(config, 1003, 1004),
+            },
+            AutoDetectPhase::Finalization => ClientConnectorState::ConnectionFinalization {
+                connection_activation: ConnectionActivationSequence::new(config, 1003, 1004),
+            },
+        };
+        connector
+    }
+
+    fn assert_connector_phase(
+        connector: &ironrdp_connector::ClientConnector,
+        phase: AutoDetectPhase,
+    ) {
+        use ironrdp_connector::ClientConnectorState;
+        match phase {
+            AutoDetectPhase::ConnectTime => assert!(matches!(
+                connector.state,
+                ClientConnectorState::ConnectTimeAutoDetection {
+                    io_channel_id: 1003,
+                    user_channel_id: 1004,
+                }
+            )),
+            AutoDetectPhase::Licensing => assert!(matches!(
+                connector.state,
+                ClientConnectorState::LicensingExchange {
+                    io_channel_id: 1003,
+                    user_channel_id: 1004,
+                    ..
+                }
+            )),
+            AutoDetectPhase::Capabilities => assert!(matches!(
+                connector.state,
+                ClientConnectorState::CapabilitiesExchange { .. }
+            )),
+            AutoDetectPhase::Finalization => assert!(matches!(
+                connector.state,
+                ClientConnectorState::ConnectionFinalization { .. }
+            )),
+        }
+    }
+
+    fn message_channel_frame(channel_id: u16, user_data: Vec<u8>) -> Vec<u8> {
+        use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
+        use ironrdp_pdu::x224::X224;
+        ironrdp_pdu::encode_vec(&X224(McsMessage::SendDataIndication(SendDataIndication {
+            initiator_id: 1002,
+            channel_id,
+            user_data: std::borrow::Cow::Owned(user_data),
+        })))
+        .expect("encode MCS Send Data Indication")
+    }
+
+    fn auto_detect_frame(
+        channel_id: u16,
+        request: ironrdp_pdu::rdp::autodetect::AutoDetectRequest,
+    ) -> Vec<u8> {
+        let pdu = ironrdp_pdu::rdp::autodetect::AutoDetectReqPdu::new(request);
+        let user_data = ironrdp_pdu::encode_vec(&pdu).expect("encode AutoDetect request");
+        message_channel_frame(channel_id, user_data)
+    }
+
+    fn auto_detect_response(
+        frame: &[u8],
+    ) -> (u16, ironrdp_pdu::rdp::autodetect::AutoDetectResponse) {
+        use ironrdp_pdu::mcs::McsMessage;
+        use ironrdp_pdu::x224::X224;
+        let decoded = ironrdp_pdu::decode::<X224<McsMessage<'_>>>(frame)
+            .expect("decode AutoDetect response X224");
+        let McsMessage::SendDataRequest(request) = decoded.0 else {
+            panic!("expected MCS Send Data Request");
+        };
+        let response = ironrdp_pdu::decode::<ironrdp_pdu::rdp::autodetect::AutoDetectRspPdu>(
+            request.user_data.as_ref(),
+        )
+        .expect("decode AutoDetect response");
+        assert_eq!(
+            response.security_header.flags,
+            ironrdp_pdu::rdp::headers::BasicSecurityHeaderFlags::AUTODETECT_RSP
+        );
+        (request.channel_id, response.response)
+    }
+
+    #[test]
+    fn connector_answers_message_channel_autodetect_in_every_phase() {
+        use ironrdp_connector::Sequence as _;
+        use ironrdp_pdu::rdp::autodetect::{
+            AutoDetectRequest as Q, AutoDetectResponse as A, BW_RESULTS_CONNECT_TIME,
+            BW_START_CONNECT_TIME, BW_STOP_CONNECT_TIME, RTT_REQUEST_CONNECT_TIME,
+        };
+
+        for phase in [
+            AutoDetectPhase::ConnectTime,
+            AutoDetectPhase::Licensing,
+            AutoDetectPhase::Capabilities,
+            AutoDetectPhase::Finalization,
+        ] {
+            let mut connector = connector_in_phase(phase);
+            assert_connector_phase(&connector, phase);
+            assert!(connector.next_pdu_hint().is_some(), "{phase:?}");
+
+            let mut output = ironrdp_pdu::WriteBuf::new();
+            let rtt = auto_detect_frame(
+                1002,
+                Q::RttRequest {
+                    sequence_number: 7,
+                    request_type: RTT_REQUEST_CONNECT_TIME,
+                },
+            );
+            let written = connector.step(&rtt, &mut output).expect("RTT request");
+            assert!(written.size().is_some(), "{phase:?}: RTT must be answered");
+            let (channel, response) = auto_detect_response(output.filled());
+            assert_eq!(channel, 1002);
+            assert_eq!(response, A::RttResponse { sequence_number: 7 });
+            assert_connector_phase(&connector, phase);
+
+            output.clear();
+            let start = auto_detect_frame(
+                1002,
+                Q::BandwidthMeasureStart {
+                    sequence_number: 8,
+                    request_type: BW_START_CONNECT_TIME,
+                },
+            );
+            let written = connector.step(&start, &mut output).expect("Start request");
+            assert!(written.size().is_none(), "{phase:?}: Start has no reply");
+            assert!(output.filled().is_empty());
+            assert_connector_phase(&connector, phase);
+
+            // An unrelated message-channel PDU (Heartbeat) must be ignored
+            // without closing the bandwidth window or leaving the phase.
+            let heartbeat =
+                message_channel_frame(1002, vec![0x00, 0x40, 0x00, 0x00, 0x08, 30, 3, 6]);
+            let written = connector
+                .step(&heartbeat, &mut output)
+                .expect("Heartbeat must be ignored");
+            assert!(written.size().is_none());
+            assert!(output.filled().is_empty());
+            assert_connector_phase(&connector, phase);
+
+            for (sequence_number, len) in [(9u16, 100usize), (10, 50)] {
+                let payload = auto_detect_frame(
+                    1002,
+                    Q::BandwidthMeasurePayload {
+                        sequence_number,
+                        payload: vec![0xAB; len],
+                    },
+                );
+                let written = connector
+                    .step(&payload, &mut output)
+                    .expect("Payload request");
+                assert!(written.size().is_none(), "Payload has no reply");
+                assert!(output.filled().is_empty());
+                assert_connector_phase(&connector, phase);
+            }
+
+            let stop = auto_detect_frame(
+                1002,
+                Q::BandwidthMeasureStop {
+                    sequence_number: 11,
+                    request_type: BW_STOP_CONNECT_TIME,
+                    payload: Some(vec![0xCD; 250]),
+                },
+            );
+            let written = connector.step(&stop, &mut output).expect("Stop request");
+            assert!(written.size().is_some(), "{phase:?}: Stop must be answered");
+            match auto_detect_response(output.filled()) {
+                (
+                    channel,
+                    A::BandwidthMeasureResults {
+                        sequence_number,
+                        response_type,
+                        time_delta_ms,
+                        byte_count,
+                    },
+                ) => {
+                    assert_eq!(channel, 1002);
+                    assert_eq!(sequence_number, 11);
+                    assert_eq!(response_type, BW_RESULTS_CONNECT_TIME);
+                    assert!(time_delta_ms >= 1);
+                    // (100 + 8) + (50 + 8) + (250 + 8)
+                    assert_eq!(byte_count, 424, "{phase:?}");
+                }
+                other => panic!("{phase:?}: unexpected response {other:?}"),
+            }
+            assert_connector_phase(&connector, phase);
+
+            // A new window must not inherit bytes from the previous one.
+            output.clear();
+            let start = auto_detect_frame(
+                1002,
+                Q::BandwidthMeasureStart {
+                    sequence_number: 12,
+                    request_type: BW_START_CONNECT_TIME,
+                },
+            );
+            connector.step(&start, &mut output).expect("second Start");
+            output.clear();
+            let payload = auto_detect_frame(
+                1002,
+                Q::BandwidthMeasurePayload {
+                    sequence_number: 13,
+                    payload: vec![0xEF; 16],
+                },
+            );
+            connector
+                .step(&payload, &mut output)
+                .expect("second Payload");
+            output.clear();
+            let stop = auto_detect_frame(
+                1002,
+                Q::BandwidthMeasureStop {
+                    sequence_number: 14,
+                    request_type: BW_STOP_CONNECT_TIME,
+                    payload: None,
+                },
+            );
+            connector.step(&stop, &mut output).expect("second Stop");
+            match auto_detect_response(output.filled()) {
+                (
+                    _,
+                    A::BandwidthMeasureResults {
+                        sequence_number,
+                        time_delta_ms,
+                        byte_count,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(sequence_number, 14);
+                    assert!(time_delta_ms >= 1);
+                    assert_eq!(byte_count, 24, "{phase:?}: second window");
+                }
+                other => panic!("{phase:?}: unexpected second response {other:?}"),
+            }
+            assert_connector_phase(&connector, phase);
+
+            // Stop without an open window still gets the minimum interval.
+            output.clear();
+            let stop = auto_detect_frame(
+                1002,
+                Q::BandwidthMeasureStop {
+                    sequence_number: 15,
+                    request_type: BW_STOP_CONNECT_TIME,
+                    payload: Some(vec![0; 8]),
+                },
+            );
+            connector
+                .step(&stop, &mut output)
+                .expect("Stop without Start");
+            match auto_detect_response(output.filled()) {
+                (
+                    _,
+                    A::BandwidthMeasureResults {
+                        sequence_number,
+                        time_delta_ms,
+                        byte_count,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(sequence_number, 15);
+                    assert_eq!(time_delta_ms, 1);
+                    assert_eq!(byte_count, 16, "{phase:?}: stop payload + header");
+                }
+                other => panic!("{phase:?}: unexpected orphan response {other:?}"),
+            }
+            assert_connector_phase(&connector, phase);
         }
     }
 }
