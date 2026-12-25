@@ -10,9 +10,9 @@
 ## Проект
 - github.com/flytimopheev-sketch/remotix (MIT, ветка main).
 - Клиент удалённого доступа для РЕД ОС: SSH, RDP, SFTP, VNC. Rust + GTK4, офлайн.
-- Последний опубликованный релиз: **v1.14.1** (24.12.2026, коммит
-  `1a04e638`), RPM/SRPM прикреплены к GitHub Release; CI — success. Готовится
-  **v1.15.0** (25.12.2026).
+- Последний опубликованный релиз: **v1.15.0** (25.12.2026, коммит
+  `659ba57b`), RPM/SRPM прикреплены к GitHub Release; CI — success
+  (main run `51740184224`, tag run `51741709388`).
 - В 1.10.0 вошли: `d4bbe314` (RDP-мышь/RC4-подсказка/автологин, SFTP-вход),
   `e8352519` (импорт `~/.ssh/config`: ProxyJump, keepalive, forwards; поля
   профиля), `3dbe28b3` (переадресация L/R/D + SOCKS5, автопереподключение,
@@ -57,7 +57,8 @@
   также на этапе активации; информационные редиректы пропускаются,
   `SurfaceCommands`/`BitmapCodecs`/`FrameAcknowledge` объявляются только при
   настроенных кодеках. Локальные fmt/clippy/тесты и cargo deny пройдены;
-  тег `v1.15.0` и GitHub Release — после зелёного CI.
+  CI main/tag зелёный, тег `v1.15.0` и GitHub Release опубликованы,
+  `remotix-1.15.0-1.x86_64.rpm` и `remotix-1.15.0-1.src.rpm` прикреплены.
 
 ## Стек
 - Rust 1.94+ + gtk4-rs (`v4_4`, совместимость с GTK 4.4/EL9 4.6); рендер cairo
@@ -586,6 +587,11 @@
   `rdp_bitmap_padding` — 1/1, `rdpsec` — 8/8; `cargo deny check` —
   advisories/bans/licenses/sources ok (офлайн-предупреждения cargo-deny об
   отсутствии доступа к yanked-статусам ожидаемы, не ошибки).
+- Публикация 1.15.0: коммит `659ba57b`; CI main run `51740184224` — success
+  (Quality gate, build-rpm); тег `v1.15.0`, tag run `51741709388` — success;
+  GitHub Release https://github.com/flytimopheev-sketch/remotix/releases/tag/v1.15.0
+  содержит `remotix-1.15.0-1.x86_64.rpm` (4 297 425 байт) и
+  `remotix-1.15.0-1.src.rpm` (218 017 693 байта).
 
 ## Статус задач
 - [x] 1.9.1: убран TS_SECURITY_HEADER + строгий тест. CI зелёный, релиз опубликован.
@@ -621,9 +627,10 @@
       Payload в `ironrdp-pdu`, восстановление `BasicSecurityHeader` для RC4
       AutoDetect. Локальные проверки пройдены; CI зелёный, тег v1.14.1 и
       GitHub Release опубликованы, RPM/SRPM прикреплены.
-- [ ] 1.15.0 (25.12.2026): RDP-печать через локальный CUPS и перехват
+- [x] 1.15.0 (25.12.2026): RDP-печать через локальный CUPS и перехват
       Redirection/Set Error Info на активации, gating возможностей. Локальные
-      проверки пройдены; тег v1.15.0 и GitHub Release — после зелёного CI.
+      проверки пройдены; CI зелёный, тег v1.15.0 и GitHub Release
+      опубликованы, RPM/SRPM прикреплены.
 - [ ] Живая проверка RDP на Windows Server: EGFX-поток, лаги, правая
       кнопка/двойной клик, доменный администратор, RDPDR-диск и печать.
       В среде агента Windows-хоста и РЕД ОС нет; протокол покрыт
