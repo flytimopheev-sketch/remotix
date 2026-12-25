@@ -1,5 +1,5 @@
 Name:           remotix
-Version:        1.14.1
+Version:        1.15.0
 Release:        1%{?dist}
 Summary:        Клиент удалённого доступа (RDP/SSH) для РЕД ОС
 License:        MIT
@@ -35,6 +35,9 @@ Requires:       ca-certificates
 # VTE для GTK4 опционален: с ним SSH-терминал получает полную эмуляцию
 # (ANSI, vim/htop), без него используется встроенный упрощённый терминал.
 Recommends:     vte291-gtk4
+# Для печати из RDP-сеанса нужны lp/lpr из CUPS; без них задания остаются
+# в ~/.local/share/remotix/prints как PostScript для ручной печати.
+Recommends:     cups-client
 
 %description
 Единый интерфейс для подключения к удалённым рабочим столам и серверам
@@ -71,6 +74,16 @@ install -Dm644 LICENSE %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
 %{_datadir}/metainfo/remotix.metainfo.xml
 
 %changelog
+* Fri Dec 25 2026 Remotix Team <flytimopheev@gmail.com> - 1.15.0
+- RDP: задания виртуального принтера отправляются в локальный CUPS через
+  lp/lpr без shell, тайм-аут 5 с, очередь REMOTIX_PRINTER, spool при ошибке
+  или отсутствии CUPS; добавлен Recommends cups-client
+- RDP: Server Redirection и Set Error Info перехватываются также на этапе
+  активации; информационные редиректы пропускаются, без NLA — отказ
+- RDP: SurfaceCommands, BitmapCodecs и FrameAcknowledge только при непустых
+  кодеках; ошибка финализации показывает неожиданный PDU
+- Безопасность: IronRDP-only, RC4 только явным разрешением, TLS-проверка,
+  handover после NLA не более двух раз с pinned SHA-256; Rust 2021 и GTK 4.4
 * Thu Dec 24 2026 Remotix Team <flytimopheev@gmail.com> - 1.14.1
 - RDP: исправлено подключение к GNOME Remote Desktop в РЕД ОС и
   FreeRDP-совместимым серверам — AutoDetect на message channel во всех фазах

@@ -203,6 +203,38 @@ pub fn decode_redirection(frame: &[u8]) -> Option<ServerRedirectionPdu> {
         .flatten()
 }
 
+/// Set Error Info, присланный сервером на этапе настройки подключения.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerErrorInfo {
+    /// `ERRINFO_NONE`: ошибки нет, PDU нужно пропустить.
+    None,
+    /// Описание ошибки (без секретов).
+    Description(String),
+}
+
+fn parse_error_info(d: &[u8]) -> Option<ServerErrorInfo> {
+    use pdu_new::rdp::headers::{ShareControlHeader, ShareControlPdu, ShareDataPdu};
+    let h = ironrdp_core_new::decode::<ShareControlHeader>(d).ok()?;
+    let ShareControlPdu::Data(data) = h.share_control_pdu else {
+        return None;
+    };
+    let ShareDataPdu::ServerSetErrorInfo(e) = data.share_data_pdu else {
+        return None;
+    };
+    use pdu_new::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+    Some(match e.0 {
+        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::None) => ServerErrorInfo::None,
+        other => ServerErrorInfo::Description(other.description().to_owned()),
+    })
+}
+
+/// Декодирует Set Error Info из кадра на этапе активации/реактивации.
+/// Возвращает `None`, если это не Set Error Info.
+pub fn decode_error_info(frame: &[u8]) -> Option<ServerErrorInfo> {
+    let ctx = pdu_new::mcs::decode_send_data_indication(frame).ok()?;
+    parse_error_info(ctx.user_data)
+}
+
 /// PDU, пришедший на этапе лицензирования и не являющийся лицензионным
 /// (без `SEC_LICENSE_PKT`), который декодер IronRDP отклонил бы.
 #[derive(Debug)]
@@ -249,12 +281,12 @@ pub fn stray_during_licensing(frame: &[u8]) -> Stray {
     }
     if let Ok(h) = ironrdp_core_new::decode::<ShareControlHeader>(d) {
         if let ShareControlPdu::Data(data) = h.share_control_pdu {
-            if let ShareDataPdu::ServerSetErrorInfo(e) = data.share_data_pdu {
-                use pdu_new::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
-                return Stray::ErrorInfo(match e.0 {
-                    ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::None) => None,
-                    other => Some(other.description().to_owned()),
-                });
+            if let ShareDataPdu::ServerSetErrorInfo(_) = data.share_data_pdu {
+                return match parse_error_info(d) {
+                    Some(ServerErrorInfo::None) => Stray::ErrorInfo(None),
+                    Some(ServerErrorInfo::Description(text)) => Stray::ErrorInfo(Some(text)),
+                    None => Stray::Licensing,
+                };
             }
         }
     }
@@ -384,11 +416,14 @@ pub fn result_name(code: u32) -> &'static str {
 }
 
 #[cfg(test)]
+pub(crate) use tests::{cert_der, error_info, gnome_like, informational, redirection_frame};
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use pdu_new::rdp::server_redirection::TargetCertificateContainer;
 
-    fn cert_der() -> Vec<u8> {
+    pub(crate) fn cert_der() -> Vec<u8> {
         use base64::Engine as _;
         const DER_B64: &str = "MIIDHTCCAgWgAwIBAgIUXo9YgSvUbPFaKsMr/225hivXG54wDQYJKoZIhvcNAQELBQAwHjEcMBoGA1UEAwwTdGFyZ2V0LmV4YW1wbGUudGVzdDAeFw0yNjEyMTgwODA3MDlaFw0zNjEyMTUwODA3MDlaMB4xHDAaBgNVBAMME3RhcmdldC5leGFtcGxlLnRlc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDAZdm4hOlSaFAqzQ46auNSxV9egky/JdRob+unoleVqUu4GipzrczLmCRbDTkHUKjdJzlXt/ko8Ach4ozeca3h3Qcaz400fgamVNQ/FJq5l6T2LPHDIJwSa97aoDGtJDvyupw/z4+esqyBFWMV1cCkoAgRmGP0Vtuorik2SO6BWjSbxdzkOiA3WgHx37Cav7lnEbDM47qlBRnLPMZB6CUYgeSW5JSZ3kyCIR9lMEa4UFz/frfJFE7swUK4xWNONhaYdYetK3UG67d3pgZzvXzrmBWlVJmwPMYCBRnlAuBpeeIzUSGMp2RuUfkaXg41fBDUYRwljBvbYAFaObJL8DVjAgMBAAGjUzBRMB0GA1UdDgQWBBTTx/cVaDIJDT+M8C7Wb9WeliwsTTAfBgNVHSMEGDAWgBTTx/cVaDIJDT+M8C7Wb9WeliwsTTAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQBL0tQSaAbBr75oo8NyaEhtepBHRwk8hXWw1cQLcd9EcYpo28Tl++vLitKBJCjC4DV7BTRWpXCXAv2wTkQBtaiZmJvBscudRXyLbCssl/Z1K/CCcFTwEjEI74agzct9SQqDKKmNVFmFJ82Ps3yz5tEEUqZzX/d0ZV1NZ9DoqXBZH2xvvE/7TqCaCk1tmi4HXewXa9fzRoekh0qiyxsZJOFZ6YjQMsp7v++3TrQk/jKxsFWihbLOWfw2MA55uqBy2tDBEPgPY6jH9CrSkw2qWZDe2RMDeiubUtZGWidky55wOifBEvn8ZdLVtUlANuTMoZVzsgtxzMDFUYhC9p+gptyZ";
         base64::engine::general_purpose::STANDARD
@@ -396,7 +431,7 @@ mod tests {
             .unwrap()
     }
 
-    fn gnome_like(cert: Vec<u8>) -> ServerRedirectionPdu {
+    pub(crate) fn gnome_like(cert: Vec<u8>) -> ServerRedirectionPdu {
         let mut p = ServerRedirectionPdu {
             session_id: 7,
             ..Default::default()
@@ -525,14 +560,22 @@ mod tests {
         );
     }
 
-    fn versioned_frame(pdu: &ServerRedirectionPdu) -> Vec<u8> {
+    pub(crate) fn informational() -> ServerRedirectionPdu {
+        ServerRedirectionPdu {
+            flags: F::NO_REDIRECT,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn redirection_frame(pdu: &ServerRedirectionPdu, versioned: bool) -> Vec<u8> {
         use pdu_new::mcs::{McsMessage, SendDataIndication};
         use pdu_new::x224::X224;
         let packet = ironrdp_core_new::encode_vec(pdu).unwrap();
         let mut user = Vec::new();
         let total = 6 + 2 + packet.len() + 1;
         user.extend_from_slice(&(total as u16).to_le_bytes());
-        user.extend_from_slice(&0x001Au16.to_le_bytes());
+        let pdu_type: u16 = if versioned { 0x001A } else { 0x000A };
+        user.extend_from_slice(&pdu_type.to_le_bytes());
         user.extend_from_slice(&1002u16.to_le_bytes());
         user.extend_from_slice(&[0, 0]);
         user.extend_from_slice(&packet);
@@ -543,6 +586,26 @@ mod tests {
             user_data: std::borrow::Cow::Owned(user),
         })))
         .unwrap()
+    }
+
+    fn versioned_frame(pdu: &ServerRedirectionPdu) -> Vec<u8> {
+        redirection_frame(pdu, true)
+    }
+
+    pub(crate) fn error_info(code: u32) -> Vec<u8> {
+        let mut u = Vec::new();
+        u.extend_from_slice(&22u16.to_le_bytes());
+        u.extend_from_slice(&0x0017u16.to_le_bytes());
+        u.extend_from_slice(&1002u16.to_le_bytes());
+        u.extend_from_slice(&0x0001_03EAu32.to_le_bytes());
+        u.push(0);
+        u.push(1);
+        u.extend_from_slice(&4u16.to_le_bytes());
+        u.push(0x2F);
+        u.push(0);
+        u.extend_from_slice(&0u16.to_le_bytes());
+        u.extend_from_slice(&code.to_le_bytes());
+        sdi(1003, u)
     }
 
     #[test]
@@ -565,7 +628,7 @@ mod tests {
         assert!(decode_versioned_redirection(&[0x03, 0, 0, 4]).is_none());
     }
 
-    fn sdi(channel: u16, user: Vec<u8>) -> Vec<u8> {
+    pub(crate) fn sdi(channel: u16, user: Vec<u8>) -> Vec<u8> {
         use pdu_new::mcs::{McsMessage, SendDataIndication};
         use pdu_new::x224::X224;
         ironrdp_core_new::encode_vec(&X224(McsMessage::SendDataIndication(SendDataIndication {
@@ -588,21 +651,6 @@ mod tests {
             stray_during_licensing(&redirect),
             Stray::Redirect(_)
         ));
-        let error_info = |code: u32| {
-            let mut u = Vec::new();
-            u.extend_from_slice(&22u16.to_le_bytes());
-            u.extend_from_slice(&0x0017u16.to_le_bytes());
-            u.extend_from_slice(&1002u16.to_le_bytes());
-            u.extend_from_slice(&0x0001_03EAu32.to_le_bytes());
-            u.push(0);
-            u.push(1);
-            u.extend_from_slice(&4u16.to_le_bytes());
-            u.push(0x2F);
-            u.push(0);
-            u.extend_from_slice(&0u16.to_le_bytes());
-            u.extend_from_slice(&code.to_le_bytes());
-            sdi(1003, u)
-        };
         assert!(matches!(
             stray_during_licensing(&error_info(0)),
             Stray::ErrorInfo(None)

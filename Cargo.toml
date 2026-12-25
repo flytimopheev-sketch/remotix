@@ -1,6 +1,6 @@
 [package]
 name = "remotix"
-version = "1.14.1"
+version = "1.15.0"
 edition = "2021"
 # MSRV 1.94: новый стек IronRDP EGFX (ironrdp-egfx 0.5.1,
 # ironrdp-dvc 0.10.1, ironrdp-core 0.3.1) требует Rust 1.94.

@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-%D0%A0%D0%95%D0%94%20%D0%9E%D0%A1%207%20%7C%208-crimson?style=flat-square)](#-установка)
 [![CI](https://github.com/flytimopheev-sketch/remotix/actions/workflows/build-rpm.yml/badge.svg?branch=main)](https://github.com/flytimopheev-sketch/remotix/actions/workflows/build-rpm.yml)
-[![Release](https://img.shields.io/badge/release-1.14.1-blue?style=flat-square)](https://github.com/flytimopheev-sketch/remotix/releases)
+[![Release](https://img.shields.io/badge/release-1.15.0-blue?style=flat-square)](https://github.com/flytimopheev-sketch/remotix/releases)
 
 Единый интерфейс для подключения к удалённым рабочим столам и серверам.
 Написан на Rust + GTK4, работает **полностью офлайн**: без облака, без телеметрии,
@@ -52,11 +52,11 @@ Remotix — это «одно окно» для всех удалённых по
 | Палитры терминала: тёмная, светлая, Solarized, Dracula, Nord, Gruvbox | ✅ готово |
 | **RDP: просмотрщик удалённого рабочего стола (IronRDP, NLA/CredSSP)** | ✅ готово |
 | RDP: графический конвейер EGFX (RemoteFX, Planar, ClearCodec, RFX Progressive) | ✅ готово |
-| RDP: передача сеанса после NLA (Server Redirection + RDSTLS) и смена разрешения без обрыва | ✅ готово |
+| RDP: передача сеанса после NLA (Server Redirection + RDSTLS), перехват Server Redirection и Set Error Info на активации, смена разрешения без обрыва | ✅ готово |
 | RDP: компактный индикатор скорости и кадров/с в левом верхнем углу | ✅ готово |
 | RDP: отдельное полноэкранное окно (`F11`, `Ctrl+Alt+Enter`) | ✅ готово |
 | RDP: проверка TLS-сертификата и явное доверие серверу по кнопке | ✅ готово |
-| RDP: переадресация домашней папки (RDPDR, включена по умолчанию) и PostScript-принтера | ✅ готово |
+| RDP: переадресация домашней папки (RDPDR, включена по умолчанию) и печать через локальный CUPS | ✅ готово |
 | RDP: исправлены правая кнопка, двойной клик и доменный вход администратора | ✅ готово |
 | SFTP: две панели, F5–F8, диалоги, прогресс передачи и безопасные копии | ✅ готово |
 | SFTP от root через `sudo`/`su` (OpenSSH `sftp-server`) | ✅ готово |
@@ -123,7 +123,7 @@ Remotix — это «одно окно» для всех удалённых по
 ### Готовый RPM-пакет
 
 ```bash
-sudo dnf install ./remotix-1.14.1-1.x86_64.rpm
+sudo dnf install ./remotix-1.15.0-1.x86_64.rpm
 ```
 
 После установки Remotix появляется в меню приложений («Сеть → Remotix»),
@@ -141,6 +141,8 @@ sudo dnf install ./remotix-1.14.1-1.x86_64.rpm
 
 Зависимости: `gtk4`, `ca-certificates` и OpenSSL (`libcrypto`/`libssl`).
 `ca-certificates` нужен rustls для проверки TLS-сертификата RDP-сервера.
+Для печати из RDP-сеанса рекомендуется `cups-client` (утилиты `lp`/`lpr`):
+без него задания принтера сохраняются в `.ps` для ручной печати.
 `libssh2` собирается статически из `vendor/` и отдельного пакета не требует.
 Пакет `vte291-gtk4` желателен, но не обязателен: без него SSH-терминал
 работает в упрощённом режиме.
@@ -152,7 +154,7 @@ sudo dnf install ./remotix-1.14.1-1.x86_64.rpm
 
 <p align="center">
   <a href="https://github.com/flytimopheev-sketch/remotix/releases">
-    <img src="https://img.shields.io/badge/releases-1.14.1-blue?style=flat-square" alt="Releases">
+    <img src="https://img.shields.io/badge/releases-1.15.0-blue?style=flat-square" alt="Releases">
   </a>
 </p>
 
@@ -399,7 +401,7 @@ SSH-сеанса одного профиля (удобно держать `tail 
 | --- | --- |
 | **Оформление** | Тема: «Графит (тёмная)» (по умолчанию), светлая, Cosmic, Океан, Уголь |
 | **Терминал** | Шрифт, размер, мигание курсора, цветовая схема |
-| **RDP** | Разрешение экрана, NLA (CredSSP), буфер обмена, глубина цвета, переадресация папки и принтера; RC4 — только по явному разрешению в профиле |
+| **RDP** | Разрешение экрана, NLA (CredSSP), буфер обмена, глубина цвета, переадресация папки и печать через локальный CUPS; RC4 — только по явному разрешению в профиле |
 | **Безопасность** | Смена мастер-пароля (все сохранённые пароли перешифровываются) |
 | **Профили** | Импорт из `~/.ssh/config`, Remmina, `.rdp`, JSON; экспорт в JSON |
 
@@ -421,8 +423,23 @@ RFX Progressive и Alpha; если сервер EGFX не поддерживае
 такую передачу: переподключается только к уже используемому адресу, закрепляет
 сертификат цели по SHA-256 из PDU и выполняет RDSTLS с одноразовыми учётными
 данными; цепочка ограничена двумя передачами, а перенаправление до входа
-(балансировка нагрузки) отклоняется. Смена разрешения сервером
+(балансировка нагрузки) отклоняется. Информационные перенаправления
+(`LB_NOREDIRECT`) игнорируются, а `Set Error Info` показывается понятной
+причиной — в том числе на этапе активации сеанса. Смена разрешения сервером
 (Deactivation–Reactivation) проходит без обрыва соединения.
+
+#### Печать из RDP-сеанса
+
+Если в профиле включён виртуальный принтер, удалённые программы видят
+**Remotix Printer**. Когда задание закрыто, Remotix отправляет файл в
+локальный CUPS через `lp` (запасной вариант — `lpr`) напрямую, без shell,
+с ожиданием не дольше 5 секунд. По умолчанию используется принтер CUPS по
+умолчанию; нужную очередь можно выбрать переменной `REMOTIX_PRINTER`
+(имя очереди без пробелов и опций, например `REMOTIX_PRINTER=Kyocera`).
+После успешной отправки временный `.ps` удаляется. Если CUPS не установлен,
+задание не принято или истекло время ожидания, файл остаётся в
+`~/.local/share/remotix/prints` для ручной печати, а причина пишется в
+`<data_dir>/logs/rdp.log`.
 
 Standard RDP Security (RC4) по умолчанию отключён и включается только явно в
 свойствах профиля. Поверх удалённого стола остаётся только компактный

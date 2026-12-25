@@ -10,9 +10,9 @@
 ## Проект
 - github.com/flytimopheev-sketch/remotix (MIT, ветка main).
 - Клиент удалённого доступа для РЕД ОС: SSH, RDP, SFTP, VNC. Rust + GTK4, офлайн.
-- Последний опубликованный релиз: **v1.14.0** (23.12.2026, коммит
-  `b901bb45`), RPM прикреплены к GitHub Release; CI — success. Готовится
-  **v1.14.1** (24.12.2026).
+- Последний опубликованный релиз: **v1.14.1** (24.12.2026, коммит
+  `1a04e638`), RPM/SRPM прикреплены к GitHub Release; CI — success. Готовится
+  **v1.15.0** (25.12.2026).
 - В 1.10.0 вошли: `d4bbe314` (RDP-мышь/RC4-подсказка/автологин, SFTP-вход),
   `e8352519` (импорт `~/.ssh/config`: ProxyJump, keepalive, forwards; поля
   профиля), `3dbe28b3` (переадресация L/R/D + SOCKS5, автопереподключение,
@@ -50,7 +50,14 @@
   коннектором во всех фазах подключения, включая обязательный
   `BandwidthMeasureResults` на `BW_STOP_CONNECT_TIME`; Stop без payload
   декодируется в `ironrdp-pdu`. Локальные fmt/clippy/тесты и live-smoke xrdp
-  пройдены; тег `v1.14.1` и GitHub Release — после зелёного CI.
+  пройдены; тег `v1.14.1` и GitHub Release опубликованы, CI зелёный.
+- **v1.15.0** (25.12.2026) — реальная печать RDP через локальный CUPS
+  (`lp`/`lpr` без shell, тайм-аут 5 с, `REMOTIX_PRINTER`, spool при
+  ошибке/отсутствии CUPS) и перехват `Server Redirection`/`Set Error Info`
+  также на этапе активации; информационные редиректы пропускаются,
+  `SurfaceCommands`/`BitmapCodecs`/`FrameAcknowledge` объявляются только при
+  настроенных кодеках. Локальные fmt/clippy/тесты и cargo deny пройдены;
+  тег `v1.15.0` и GitHub Release — после зелёного CI.
 
 ## Стек
 - Rust 1.94+ + gtk4-rs (`v4_4`, совместимость с GTK 4.4/EL9 4.6); рендер cairo
@@ -95,12 +102,15 @@
   - write_input_frame → secure_outgoing_frame → queue_input → flush_outgoing.
   - flush_outgoing пишет в нижележащий поток (Framed не реализует io::Write),
     WouldBlock — не ошибка, остаток уходит на следующем шаге.
-  - finalize_connection (1.14.0) — блокирующее завершение подключения:
-    для TLS/NLA и handover перехватывает служебные PDU лицензирования
-    (Server Redirection, Deactivate All, Set Error Info, heartbeat);
-    message-channel AutoDetect передаётся коннектору, внешний
-    AutoDetectResponder отвечает только на запросы вне канала сообщений на
-    этапе лицензирования; legacy RC4 идёт без перехвата.
+  - finalize_connection (1.14.0; активация — 1.15.0) — блокирующее завершение
+    подключения: для TLS/NLA и handover перехватывает служебные PDU на этапах
+    лицензирования и активации (Server Redirection, Deactivate All, Set Error
+    Info, heartbeat); message-channel AutoDetect передаётся коннектору,
+    внешний AutoDetectResponder отвечает только на запросы вне канала
+    сообщений на этапе лицензирования; legacy RC4 идёт без перехвата.
+    В 1.15.0 добавлены `SetupPhase::{Licensing, Activation}`, пропуск
+    информационных редиректов и `ERRINFO_NONE`, понятные ошибки с указанием
+    этапа; ожидаемые PDU активации по-прежнему обрабатывает коннектор.
   - src/protocols/rdp/redirect.rs — разбор ServerRedirection (обычный и
     версионный Share Control 0x001A), Client Handover после NLA (не более
     MAX_HANDOVERS=2, только same-computer), RDSTLS с одноразовыми кредами и
@@ -134,8 +144,12 @@
   наследует системные цвета; `DEFAULT_THEME = "graphite"`, старая тема `dark`
   мигрирует на «Графит»; CSS совместим с GTK 4.4 (без `:focus-visible`).
 - src/protocols/rdp/rdpdr.rs — серверная часть RDPDR: диск Remotix Home
-  (только домашний каталог) и виртуальный PostScript-принтер (spool в
-  data_dir/prints); wire-level unit-тесты.
+  (только домашний каталог) и виртуальный PostScript-принтер «Remotix
+  Printer» (spool в data_dir/prints). С 1.15.0 закрытое задание печати
+  отправляется локальному CUPS через `lp`/`lpr` без shell (тайм-аут 5 с,
+  `REMOTIX_PRINTER`, ограниченный stderr); при ошибке/отсутствии CUPS файл
+  остаётся в spool. Wire-level unit-тесты и тесты печати с поддельными
+  `lp`/`lpr`.
 - src/ui/rdp_viewer.rs — DrawingArea в Overlay; Motion/GestureClick/Scroll;
   current_button() для правой кнопки и двойного клика; map_coordinates;
   worker шлёт копию кадра только при take_image_dirty() (без полного memcmp и
@@ -246,9 +260,11 @@
 17. **RDPDR** — один диск (DRIVE_DEVICE_ID=1, «Remotix Home») и один принтер
     (PRINTER_DEVICE_ID=2, «Remotix Printer»). Диск показывает только
     home_dir; пути от Windows санитизируются, симлинки за корень отклоняются.
-    Принтер std-only: Create/Write/Close, PostScript в data_dir/prints, лимит
-    размера. RDPDR и RDPSND подключаются вместе (Windows не активирует RDPDR
-    без RDPSND), но только если включена хотя бы одна переадресация.
+    Принтер std-only: Create/Write/Close, PostScript, лимит размера. С 1.15.0
+    готовое задание уходит в локальный CUPS (`lp`/`lpr`), файл spool — только
+    резерв при ошибке/отсутствии CUPS (см. решение 30). RDPDR и RDPSND
+    подключаются вместе (Windows не активирует RDPDR без RDPSND), но только
+    если включена хотя бы одна переадресация.
 18. **Доменный RDP-вход** — `DOMAIN\user` разбирается на домен и логин, UPN
     остаётся целиком, отдельное поле домена не дублируется. Смешанные формы
     (`DOMAIN\user@domain`) и конфликт домена с полем — ошибка до подключения.
@@ -331,6 +347,31 @@
     `Ctrl+Alt+Del` удалены целиком (UI, настройки, `RdpConnection`), экран
     всегда Fit; полный экран — отдельное окно (`F11`/`Ctrl+Alt+Enter`),
     автообновление полного кадра сохранено. GTK 4.4/CSS без 4.6-селекторов.
+30. **Печать RDP через CUPS (1.15.0).** При закрытии задания backend ищет в
+    `PATH` `lp`, затем `lpr`, и запускает команду напрямую (без shell):
+    `lp [-d очередь] файл` или `lpr [-P очередь] файл`. Очередь берётся из
+    `REMOTIX_PRINTER` только после проверки (не пусто, ≤128 байт, не
+    начинается с `-`, без пробелов/управляющих символов), иначе используется
+    принтер CUPS по умолчанию. Ожидание ограничено 5 с; при тайм-ауте процесс
+    убивается. stderr пишется в ограниченный временный файл (до 1024 байт,
+    в журнал до 300 символов) и удаляется вместе с временным файлом; после
+    успешной постановки в очередь `.ps` удаляется. При ошибке/тайм-ауте
+    файл остаётся в `~/.local/share/remotix/prints`, сервер получает
+    `UNSUCCESSFUL`. Если `lp`/`lpr` не найдены, задание остаётся в spool,
+    пишется предупреждение, сервер получает `SUCCESS` (совместимый fallback).
+    Spool-каталог `0700`, задания `0600`, имена санитизируются.
+31. **Служебные PDU на активации (1.15.0).** `SetupPhase` определяет этап по
+    состоянию коннектора до шага: `ConnectTimeAutoDetection` и
+    `LicensingExchange` — лицензирование, `CapabilitiesExchange` и
+    `ConnectionFinalization` — активация. На обоих этапах при TLS/NLA/handover
+    перехватываются `Server Redirection` (обычный и версионный `0x001A`),
+    `Set Error Info` и heartbeat; `LB_NOREDIRECT` и `ERRINFO_NONE`
+    пропускаются, неинформативный редирект после NLA уходит в handover, а без
+    NLA отклоняется с отдельной ошибкой. Ожидаемые PDU активации передаются
+    коннектору, ошибка финализации печатает неожиданный PDU. В
+    `connection_activation.rs` `SurfaceCommands`, `BitmapCodecs` и
+    `FrameAcknowledge` добавляются в Confirm Active только при непустом списке
+    кодеков в `BitmapConfig`.
 
 ## CI (.github/workflows/build-rpm.yml)
 - Триггеры: push main, теги v*, workflow_dispatch (input publish_release).
@@ -514,7 +555,37 @@
   TLS-подключение и получение кадра, правки теста откачены. Это ограничение
   тестового сертификата, не кода; живой РЕД ОС с GNOME Remote Desktop
   недоступен. Тестовый прокси на 3389 после проверки остановлен.
-- CI и GitHub Release для тега `v1.14.1` — проверить после push.
+- CI и GitHub Release для тега `v1.14.1` проверены: CI runs 51538035168 и
+  51540103361 — success; GitHub Release содержит
+  `remotix-1.14.1-1.x86_64.rpm` и `remotix-1.14.1-1.src.rpm`.
+
+## Журнал 25.12.2026
+- Выпуск 1.15.0:
+  - RDPDR-печать: `LocalPrinter`/`PrintTool`, поиск `lp`/`lpr` в `PATH`,
+    проверка `REMOTIX_PRINTER`, argv без shell, тайм-аут 5 с с kill, захват
+    stderr в ограниченный файл и его очистка; успешная отправка удаляет
+    `.ps`, ошибка/тайм-аут оставляет файл и возвращает `UNSUCCESSFUL`,
+    отсутствие CUPS оставляет файл и возвращает `SUCCESS`.
+  - RDP: `SetupPhase`, `ServerErrorInfo`, `decode_error_info`; в
+    `finalize_connection` перехват `Server Redirection`, `Set Error Info`,
+    `Deactivate All` и heartbeat на лицензировании и активации; пропуск
+    `LB_NOREDIRECT`/`ERRINFO_NONE`; отказ редиректа без NLA; в
+    `connect_with`/`run_reactivation` — сброс состояния и следование
+    handover; в `connection_activation.rs` gating surface/codec capability;
+    диагностика неожиданного PDU финализации.
+  - Тесты: redirect/информационные редиректы в лицензировании и активации,
+    `Set Error Info` с этапом, gating возможностей, guard handover (NLA,
+    лимит 2, отказ чужому адресу), безопасные argv и fake-`lp`/`lpr` для
+    успеха/ошибки/тайм-аута/отсутствия CUPS.
+  - Документация и UI: подсказка принтера в редакторе профиля, README,
+    user-guide, architecture, CHANGELOG, spec (+`Recommends: cups-client`),
+    metainfo, версия 1.15.0 в Cargo.toml/Cargo.lock.
+- Локальный quality gate (25.12.2026): `cargo fmt --check` — успешно;
+  `cargo clippy --locked --all-targets -- -D warnings` — без предупреждений;
+  `cargo test --locked` — 402 passed, 0 failed, 8 ignored; интеграционные
+  `rdp_bitmap_padding` — 1/1, `rdpsec` — 8/8; `cargo deny check` —
+  advisories/bans/licenses/sources ok (офлайн-предупреждения cargo-deny об
+  отсутствии доступа к yanked-статусам ожидаемы, не ошибки).
 
 ## Статус задач
 - [x] 1.9.1: убран TS_SECURITY_HEADER + строгий тест. CI зелёный, релиз опубликован.
@@ -548,8 +619,11 @@
       на message channel во всех фазах коннектора, общее окно Bandwidth
       Measure, обязательный `BandwidthMeasureResults` на Stop, Stop без
       Payload в `ironrdp-pdu`, восстановление `BasicSecurityHeader` для RC4
-      AutoDetect. Локальные проверки пройдены; тег v1.14.1 и GitHub Release —
-      после зелёного CI.
+      AutoDetect. Локальные проверки пройдены; CI зелёный, тег v1.14.1 и
+      GitHub Release опубликованы, RPM/SRPM прикреплены.
+- [ ] 1.15.0 (25.12.2026): RDP-печать через локальный CUPS и перехват
+      Redirection/Set Error Info на активации, gating возможностей. Локальные
+      проверки пройдены; тег v1.15.0 и GitHub Release — после зелёного CI.
 - [ ] Живая проверка RDP на Windows Server: EGFX-поток, лаги, правая
       кнопка/двойной клик, доменный администратор, RDPDR-диск и печать.
       В среде агента Windows-хоста и РЕД ОС нет; протокол покрыт
@@ -637,6 +711,25 @@
 - Новые rdpdr/rdpsnd используют edition 2024 и заявляют rust-version 1.88;
   фактическая сборка проверена на Rust 1.99.1 (EL9 CI использует свой rustc).
 - FreeRDP по-прежнему не используется; RDP остаётся на IronRDP.
+
+## Ограничения 1.15.0
+- Реального хоста РЕД ОС / GNOME Remote Desktop и Windows Server в среде
+  агента нет: перехват Redirection/Set Error Info на лицензировании и
+  активации, пропуск информационных редиректов, отказ без NLA, лимит двух
+  передач, guard смены адреса и gating возможностей подтверждены
+  синтетическими тестами; живой smoke xrdp проверяет TLS-подключение и
+  интерфейс, но не handover/RDSTLS и не реальный EGFX-поток.
+- Реальный CUPS и физический принтер в среде агента недоступны: печать
+  проверена тестами с поддельными `lp`/`lpr` (успех, ошибка, тайм-аут,
+  отсутствие CUPS, argv без shell); формат PostScript на конкретном
+  принтере/драйвере требует проверки на целевом стенде.
+- Отправка задания в CUPS синхронна в потоке RDP-сеанса и ограничена 5 с:
+  при недоступном CUPS сеанс может кратковременно замедлиться на время
+  ожидания; файл задания при этом сохраняется.
+- Локальные live xrdp-тесты `connects_and_receives_frame` и
+  `full_refresh_request_is_accepted_by_server` при поднятом xrdp падают на
+  самоподписанном сертификате xrdp с `CA:TRUE` (`CAUsedAsEndEntity`) — это
+  ограничение тестового сертификата, а не кода.
 
 ## Ограничения 1.14.1
 - Реального хоста РЕД ОС / GNOME Remote Desktop в среде агента нет:

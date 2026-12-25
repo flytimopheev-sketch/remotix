@@ -56,6 +56,18 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="1.15.0" date="2026-12-25">
+      <description>
+        <p>Настоящая печать из RDP через локальный CUPS и исправление обработки передачи сеанса и ошибок на этапе активации.</p>
+        <ul>
+          <li>RDP: виртуальный принтер Remotix Printer отправляет задания в CUPS через lp/lpr без shell, с тайм-аутом 5 с и очередью REMOTIX_PRINTER</li>
+          <li>RDP: при ошибке, тайм-ауте или отсутствии CUPS файл .ps остаётся в каталоге prints для ручной печати</li>
+          <li>RDP: Server Redirection и Set Error Info обрабатываются также на этапе активации; информационные редиректы пропускаются, без NLA — отказ</li>
+          <li>RDP: SurfaceCommands, BitmapCodecs и FrameAcknowledge объявляются только при настроенных кодеках</li>
+          <li>Безопасность: IronRDP-only, RC4 только явным разрешением, TLS-проверка и ограничения handover сохранены</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.14.1" date="2026-12-24">
       <description>
         <p>Исправлено подключение RDP к GNOME Remote Desktop в РЕД ОС и FreeRDP-совместимым серверам: AutoDetect и измерение полосы пропускания на message channel обрабатываются на всех этапах подключения.</p>

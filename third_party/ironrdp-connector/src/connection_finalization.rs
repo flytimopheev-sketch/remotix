@@ -255,7 +255,13 @@ impl Sequence for ConnectionFinalizationSequence {
 
                         ConnectionFinalizationState::Finished
                     }
-                    _ => return Err(general_err!("unexpected server message")),
+                    _ => {
+                        return Err(reason_err!(
+                            "connection finalization",
+                            "unexpected server message: {:?}",
+                            ctx.pdu
+                        ));
+                    }
                 };
 
                 (Written::Nothing, next_state)

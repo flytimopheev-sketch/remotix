@@ -797,6 +797,12 @@ enum FinalizeOutcome {
     Redirect(Box<ironrdp_pdu_new::rdp::server_redirection::ServerRedirectionPdu>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupPhase {
+    Licensing,
+    Activation,
+}
+
 /// Что делать после обработки ответов активной стадии.
 enum RunDisposition {
     Continue,
@@ -974,11 +980,12 @@ fn perform_credssp_step<S: Read + Write>(
 }
 
 /// Завершает последовательность подключения IronRDP 0.10, перехватывая
-/// неожиданные PDU на этапе лицензирования (Server Redirection, Set Error Info,
-/// AutoDetect вне message channel, heartbeat), которые старый коннектор не умеет
-/// разбирать. AutoDetect на message channel передаётся коннектору, чтобы окно
-/// Bandwidth Measure было единым на всех этапах. Для NLA/TLS входящие кадры не
-/// зашифрованы; для legacy RC4 перехват отключён, потому что кадры зашифрованы.
+/// неожиданные PDU на этапах лицензирования и активации, которые старый
+/// коннектор не умеет разбирать: Server Redirection, Set Error Info, AutoDetect
+/// вне message channel, heartbeat. AutoDetect на message channel передаётся
+/// коннектору, чтобы окно Bandwidth Measure было единым на всех этапах. Для
+/// NLA/TLS входящие кадры не зашифрованы; для legacy RC4 перехват отключён,
+/// потому что кадры зашифрованы.
 #[allow(clippy::too_many_arguments)]
 fn finalize_connection<S: Read + Write>(
     mut connector: ironrdp_connector::ClientConnector,
@@ -1012,76 +1019,115 @@ fn finalize_connection<S: Read + Write>(
                 .read_by_hint(hint)
                 .map_err(|e| format!("ошибка чтения PDU: {e}"))?;
 
-            let (io_channel_id, user_channel_id, licensing) = match &connector.state {
+            let (io_channel_id, user_channel_id, phase) = match &connector.state {
                 ClientConnectorState::ConnectTimeAutoDetection {
                     io_channel_id,
                     user_channel_id,
-                } => (Some(*io_channel_id), Some(*user_channel_id), true),
+                } => (
+                    Some(*io_channel_id),
+                    Some(*user_channel_id),
+                    Some(SetupPhase::Licensing),
+                ),
                 ClientConnectorState::LicensingExchange {
                     io_channel_id,
                     user_channel_id,
                     ..
-                } => (Some(*io_channel_id), Some(*user_channel_id), true),
-                _ => (None, None, false),
+                } => (
+                    Some(*io_channel_id),
+                    Some(*user_channel_id),
+                    Some(SetupPhase::Licensing),
+                ),
+                ClientConnectorState::CapabilitiesExchange {
+                    connection_activation,
+                }
+                | ClientConnectorState::ConnectionFinalization {
+                    connection_activation,
+                    ..
+                } => (
+                    Some(connection_activation.io_channel_id()),
+                    Some(connection_activation.user_channel_id()),
+                    Some(SetupPhase::Activation),
+                ),
+                _ => (None, None, None),
             };
 
-            if intercept_strays && licensing {
-                match redirect::stray_during_licensing(&pdu) {
-                    redirect::Stray::Licensing => {}
-                    redirect::Stray::Redirect(redirection) => {
-                        if allow_redirect {
-                            return Ok(FinalizeOutcome::Redirect(redirection));
+            if intercept_strays {
+                if let Some(phase) = phase {
+                    match redirect::stray_during_licensing(&pdu) {
+                        redirect::Stray::Licensing => {}
+                        redirect::Stray::Redirect(redirection) => {
+                            if redirection.is_informational() {
+                                // LB_NOREDIRECT: информационное перенаправление,
+                                // переподключение не требуется.
+                                continue;
+                            }
+                            if allow_redirect {
+                                return Ok(FinalizeOutcome::Redirect(redirection));
+                            }
+                            return Err("сервер запросил передачу сеанса без NLA; передача \
+                                 выполняется только после успешного входа по NLA"
+                                .to_string());
                         }
-                        return Err(
-                            "сервер предложил перенаправить сеанс на этапе первоначального \
-                             подключения; автоматическое перенаправление в этом случае не \
-                             выполняется"
-                                .to_string(),
-                        );
-                    }
-                    redirect::Stray::DeactivateAll => {
-                        return Err("сервер завершил сеанс на этапе настройки подключения \
-                             (Deactivate All)"
-                            .to_string());
-                    }
-                    // Запросы Auto-Detect на message channel обрабатывает сам
-                    // коннектор (включая LicensingExchange), чтобы состояние
-                    // Bandwidth Measure было общим для всех этапов.
-                    redirect::Stray::AutoDetect { channel, .. }
-                        if Some(channel) == connector.message_channel_id => {}
-                    redirect::Stray::AutoDetect { channel, request } => {
-                        if let Some(reply) = autodetect.answer(request, Instant::now()) {
-                            if let (Some(io), Some(user)) = (io_channel_id, user_channel_id) {
-                                let mut reply_buf = ironrdp_pdu::WriteBuf::new();
-                                let written = connector
-                                    .encode_autodetect_response(
-                                        io,
-                                        user,
-                                        channel,
-                                        &reply,
-                                        &mut reply_buf,
-                                    )
-                                    .map_err(|e| describe_error(&e))?;
-                                if written.size().is_some() {
-                                    framed.write_all(reply_buf.filled()).map_err(|e| {
-                                        format!("ошибка отправки ответа AutoDetect: {e}")
-                                    })?;
+                        redirect::Stray::DeactivateAll => {
+                            if phase == SetupPhase::Licensing {
+                                return Err(
+                                    "сервер завершил сеанс на этапе настройки подключения \
+                                     (Deactivate All)"
+                                        .to_string(),
+                                );
+                            }
+                            // На этапе CapabilitiesExchange коннектор сам
+                            // пропускает Deactivate All до Demand Active.
+                        }
+                        // Запросы Auto-Detect на message channel обрабатывает сам
+                        // коннектор, чтобы состояние Bandwidth Measure было общим
+                        // для всех этапов.
+                        redirect::Stray::AutoDetect { channel, .. }
+                            if Some(channel) == connector.message_channel_id => {}
+                        redirect::Stray::AutoDetect { channel, request } => {
+                            if let Some(reply) = autodetect.answer(request, Instant::now()) {
+                                if let (Some(io), Some(user)) = (io_channel_id, user_channel_id) {
+                                    let mut reply_buf = ironrdp_pdu::WriteBuf::new();
+                                    let written = connector
+                                        .encode_autodetect_response(
+                                            io,
+                                            user,
+                                            channel,
+                                            &reply,
+                                            &mut reply_buf,
+                                        )
+                                        .map_err(|e| describe_error(&e))?;
+                                    if written.size().is_some() {
+                                        framed.write_all(reply_buf.filled()).map_err(|e| {
+                                            format!("ошибка отправки ответа AutoDetect: {e}")
+                                        })?;
+                                    }
                                 }
                             }
+                            continue;
                         }
-                        continue;
-                    }
-                    redirect::Stray::Heartbeat => continue,
-                    redirect::Stray::ErrorInfo(None) => continue,
-                    redirect::Stray::ErrorInfo(Some(text)) => {
-                        return Err(format!(
-                            "сервер сообщил об ошибке на этапе лицензирования: {text}"
-                        ));
-                    }
-                    redirect::Stray::Other(head) => {
-                        return Err(format!(
-                            "сервер прислал неожиданный PDU на этапе лицензирования: {head}"
-                        ));
+                        redirect::Stray::Heartbeat => continue,
+                        redirect::Stray::ErrorInfo(None) => continue,
+                        redirect::Stray::ErrorInfo(Some(text)) => {
+                            let stage = match phase {
+                                SetupPhase::Licensing => "лицензирования",
+                                SetupPhase::Activation => "активации сеанса",
+                            };
+                            return Err(format!(
+                                "сервер сообщил об ошибке на этапе {stage}: {text}"
+                            ));
+                        }
+                        redirect::Stray::Other(head) => {
+                            if phase == SetupPhase::Licensing {
+                                return Err(format!(
+                                    "сервер прислал неожиданный PDU на этапе лицензирования: \
+                                     {head}"
+                                ));
+                            }
+                            // На этапе активации это могут быть ожидаемые
+                            // Share Control/Data PDU — пусть их разбирает
+                            // коннектор и сам сообщает понятную ошибку.
+                        }
                     }
                 }
             }
@@ -1260,6 +1306,11 @@ impl RdpConnection {
                 // и возвращает здесь ошибку декодирования. Проверяем кадр сами.
                 if action == ironrdp_pdu::Action::X224 {
                     if let Some(pdu) = redirect::decode_redirection(&payload) {
+                        if pdu.is_informational() {
+                            // LB_NOREDIRECT: информационное перенаправление,
+                            // переподключаться не нужно.
+                            return Ok(true);
+                        }
                         self.follow_handover(pdu)?;
                         return Ok(true);
                     }
@@ -1463,6 +1514,28 @@ impl RdpConnection {
                     .map_err(|e| format!("ошибка расшифровки PDU реактивации: {}", e.report()))?
                     .into_owned()
             };
+
+            // Во время реактивации сервер может прислать Server Redirection
+            // или Set Error Info. Старый коннектор их не разбирает; проверяем
+            // сами после расшифровки (для RC4) и до передачи в sequence.
+            if let Some(pdu) = redirect::decode_redirection(&frame) {
+                if pdu.is_informational() {
+                    continue;
+                }
+                self.reactivation = None;
+                self.follow_handover(pdu)?;
+                return Ok(true);
+            }
+            if let Some(error_info) = redirect::decode_error_info(&frame) {
+                match error_info {
+                    redirect::ServerErrorInfo::None => continue,
+                    redirect::ServerErrorInfo::Description(text) => {
+                        return Err(format!(
+                            "сервер сообщил об ошибке при реактивации сеанса: {text}"
+                        ));
+                    }
+                }
+            }
 
             let mut buf = ironrdp_pdu::WriteBuf::new();
             let (written, finalized) = {
@@ -2530,9 +2603,25 @@ impl RdpConnection {
     fn connect_with(&mut self, credssp: bool, tls: bool, legacy: bool) -> Result<(), String> {
         let opts = &self.profile.rdp_options;
 
+        // Каждая попытка подключения начинается с чистого состояния: после
+        // неудачной попытки (например, NLA с последующим отказом) нельзя
+        // оставлять peer_addr/nla_active/счётчик передач от прошлого режима.
+        self.connected = false;
+        self.framed = None;
+        self.stage = None;
+        self.reactivation = None;
+        self.activation_factory = None;
+        self.image = None;
+        self.gfx = None;
+        self.outgoing.clear();
+        self.peer_addr = None;
+        self.nla_active = false;
+        self.handover_count = 0;
+        self.close_reason = None;
+        self.security = RdpSecurity::Unknown;
+
         // Каждая попытка подключения получает свежий графический конвейер:
         // слушатель EGFX привязывается к DrdynvcClient этого коннектора.
-        self.gfx = None;
         let gfx = GfxSession::new();
 
         // 1. TCP-подключение к RDP-серверу. connect_timeout не даёт окну
@@ -2642,10 +2731,15 @@ impl RdpConnection {
         };
 
         // 9. Завершаем процедуру подключения (NLA — через RdpNetworkClient).
-        //    Для TLS/NLA перехватываем неожиданные PDU на этапе лицензирования
-        //    (Server Redirection, Set Error Info, AutoDetect вне message
-        //    channel). Первоначальное перенаправление не выполняем: это
-        //    балансировка нагрузки, а не передача уже открытой сессии.
+        //    Для TLS/NLA перехватываем неожиданные PDU на этапах лицензирования
+        //    и активации (Server Redirection, Set Error Info, AutoDetect вне
+        //    message channel). Первоначальное перенаправление после NLA
+        //    выполняем: GNOME Remote Desktop в режиме удалённого входа передаёт
+        //    сеанс от системного демона гриттеру/сессии пользователя. Без NLA
+        //    передача запрещена.
+        self.peer_addr = Some(peer_addr);
+        self.nla_active = nla_active;
+        self.handover_count = 0;
         let outcome = finalize_connection(
             connector,
             &mut framed,
@@ -2655,16 +2749,17 @@ impl RdpConnection {
             ironrdp_connector::ServerName::from(self.profile.host.clone()),
             server_public_key,
             !legacy,
-            false,
+            nla_active,
         )
         .map_err(|e| format!("ошибка завершения RDP-подключения: {e}"))?;
         let connection_result = match outcome {
             FinalizeOutcome::Connected(result) => *result,
-            FinalizeOutcome::Redirect(_) => {
-                return Err(
-                    "сервер предложил перенаправление на этапе первоначального подключения"
-                        .to_string(),
-                );
+            FinalizeOutcome::Redirect(pdu) => {
+                // Старое соединение закрываем до открытия ноги передачи.
+                drop(framed);
+                self.follow_handover(*pdu)?;
+                self.connected = true;
+                return Ok(());
             }
         };
         let _ = upgraded;
@@ -4510,5 +4605,334 @@ mod tests {
             }
             assert_connector_phase(&connector, phase);
         }
+    }
+
+    struct MemoryStream {
+        input: std::io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl std::io::Read for MemoryStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.input, buf)
+        }
+    }
+
+    impl std::io::Write for MemoryStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run_finalize(
+        connector: ironrdp_connector::ClientConnector,
+        frames: &[Vec<u8>],
+        intercept_strays: bool,
+        allow_redirect: bool,
+    ) -> (Result<FinalizeOutcome, String>, Vec<u8>) {
+        let input: Vec<u8> = frames.concat();
+        let mut framed = ironrdp_blocking::Framed::new(MemoryStream {
+            input: std::io::Cursor::new(input),
+            output: Vec::new(),
+        });
+        let mut network = RdpNetworkClient {
+            ignore_certificate: true,
+        };
+        let result = finalize_connection(
+            connector,
+            &mut framed,
+            &mut network,
+            ironrdp_connector::ServerName::from("127.0.0.1".to_string()),
+            Vec::new(),
+            intercept_strays,
+            allow_redirect,
+        );
+        let (stream, _) = framed.into_inner();
+        (result, stream.output)
+    }
+
+    fn expect_redirect(
+        result: Result<FinalizeOutcome, String>,
+        context: &str,
+    ) -> ironrdp_pdu_new::rdp::server_redirection::ServerRedirectionPdu {
+        match result {
+            Ok(FinalizeOutcome::Redirect(pdu)) => *pdu,
+            Ok(_) => panic!("{context}: expected Redirect, got another outcome"),
+            Err(error) => panic!("{context}: expected Redirect, got error: {error}"),
+        }
+    }
+
+    #[test]
+    fn redirects_are_followed_during_licensing_and_activation_after_nla() {
+        let cert = redirect::cert_der();
+        for phase in [
+            AutoDetectPhase::ConnectTime,
+            AutoDetectPhase::Licensing,
+            AutoDetectPhase::Capabilities,
+            AutoDetectPhase::Finalization,
+        ] {
+            for versioned in [false, true] {
+                let pdu = redirect::gnome_like(cert.clone());
+                let frame = redirect::redirection_frame(&pdu, versioned);
+                let (result, output) =
+                    run_finalize(connector_in_phase(phase), &[frame], true, true);
+                assert!(
+                    output.is_empty(),
+                    "{phase:?}: redirect must not emit a reply"
+                );
+                let followed =
+                    expect_redirect(result, &format!("{phase:?}, versioned={versioned}"));
+                assert_eq!(followed.session_id, 7);
+                assert!(!followed.is_informational());
+            }
+        }
+    }
+
+    #[test]
+    fn informational_redirects_are_skipped_and_non_nla_redirects_refused() {
+        let cert = redirect::cert_der();
+        for phase in [
+            AutoDetectPhase::ConnectTime,
+            AutoDetectPhase::Licensing,
+            AutoDetectPhase::Capabilities,
+            AutoDetectPhase::Finalization,
+        ] {
+            let info = redirect::redirection_frame(&redirect::informational(), true);
+            let real = redirect::redirection_frame(&redirect::gnome_like(cert.clone()), false);
+
+            let (result, _) = run_finalize(
+                connector_in_phase(phase),
+                &[info.clone(), real.clone()],
+                true,
+                true,
+            );
+            let followed = expect_redirect(result, &format!("{phase:?}: after informational"));
+            assert_eq!(followed.session_id, 7);
+
+            let (result, _) = run_finalize(connector_in_phase(phase), &[info], true, true);
+            match result {
+                Err(error) => assert!(
+                    error.contains("ошибка чтения PDU"),
+                    "{phase:?}: informational redirect must be skipped, then EOF: {error}"
+                ),
+                Ok(_) => panic!("{phase:?}: informational redirect must not be returned"),
+            }
+
+            let (result, _) = run_finalize(
+                connector_in_phase(phase),
+                std::slice::from_ref(&real),
+                true,
+                false,
+            );
+            match result {
+                Err(error) => {
+                    assert!(error.contains("без NLA"), "{phase:?}: {error}");
+                    assert!(!error.contains("127.0.0.1"), "{phase:?}: {error}");
+                }
+                Ok(_) => panic!("{phase:?}: redirect without NLA must be refused"),
+            }
+        }
+    }
+
+    #[test]
+    fn set_error_info_is_skipped_or_surfaced_with_setup_stage() {
+        let real = redirect::redirection_frame(&redirect::gnome_like(redirect::cert_der()), false);
+        for phase in [
+            AutoDetectPhase::ConnectTime,
+            AutoDetectPhase::Licensing,
+            AutoDetectPhase::Capabilities,
+            AutoDetectPhase::Finalization,
+        ] {
+            let (result, _) = run_finalize(
+                connector_in_phase(phase),
+                &[redirect::error_info(0), real.clone()],
+                true,
+                true,
+            );
+            let followed = expect_redirect(result, &format!("{phase:?}: ERRINFO_NONE"));
+            assert_eq!(followed.session_id, 7);
+
+            let (result, _) = run_finalize(
+                connector_in_phase(phase),
+                &[redirect::error_info(0x0000_0003)],
+                true,
+                true,
+            );
+            let expected_stage = match phase {
+                AutoDetectPhase::ConnectTime | AutoDetectPhase::Licensing => "лицензирования",
+                AutoDetectPhase::Capabilities | AutoDetectPhase::Finalization => "активации сеанса",
+            };
+            match result {
+                Err(error) => {
+                    assert!(
+                        error.contains("сервер сообщил об ошибке"),
+                        "{phase:?}: {error}"
+                    );
+                    assert!(error.contains(expected_stage), "{phase:?}: {error}");
+                    assert!(!error.contains("неожиданный PDU"), "{phase:?}: {error}");
+                    assert!(!error.trim_end().ends_with(':'), "{phase:?}: {error}");
+                }
+                Ok(_) => panic!("{phase:?}: Set Error Info must abort setup"),
+            }
+        }
+    }
+
+    fn demand_active_frame() -> Vec<u8> {
+        use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
+        use ironrdp_pdu::rdp::capability_sets::{DemandActive, ServerDemandActive};
+        use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu};
+        use ironrdp_pdu::x224::X224;
+
+        let user_data = ironrdp_pdu::encode_vec(&ShareControlHeader {
+            pdu_source: 0x03EA,
+            share_id: 0x0001_03EA,
+            share_control_pdu: ShareControlPdu::ServerDemandActive(ServerDemandActive {
+                pdu: DemandActive {
+                    source_descriptor: "test".to_string(),
+                    capability_sets: Vec::new(),
+                },
+            }),
+        })
+        .expect("encode ServerDemandActive");
+        ironrdp_pdu::encode_vec(&X224(McsMessage::SendDataIndication(SendDataIndication {
+            initiator_id: 0x03EA,
+            channel_id: 1003,
+            user_data: std::borrow::Cow::Owned(user_data),
+        })))
+        .expect("encode MCS SendDataIndication")
+    }
+
+    fn connector_with_bitmap(
+        bitmap: Option<ironrdp_connector::BitmapConfig>,
+    ) -> ironrdp_connector::ClientConnector {
+        use ironrdp_connector::connection_activation::ConnectionActivationSequence;
+        use ironrdp_connector::{ClientConnector, ClientConnectorState};
+
+        let config = ironrdp_connector::Config {
+            bitmap,
+            ..connector_config_for_tests()
+        };
+        let mut connector = ClientConnector::new(config.clone(), "127.0.0.1:3389".parse().unwrap());
+        connector.message_channel_id = Some(1002);
+        connector.state = ClientConnectorState::CapabilitiesExchange {
+            connection_activation: ConnectionActivationSequence::new(config, 1003, 1004),
+        };
+        connector
+    }
+
+    fn confirm_active_capabilities(
+        bitmap: Option<ironrdp_connector::BitmapConfig>,
+    ) -> Vec<ironrdp_pdu::rdp::capability_sets::CapabilitySet> {
+        use ironrdp_connector::Sequence as _;
+        use ironrdp_pdu::mcs::McsMessage;
+        use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu};
+        use ironrdp_pdu::x224::X224;
+
+        let frame = demand_active_frame();
+        let mut connector = connector_with_bitmap(bitmap);
+        let mut output = ironrdp_pdu::WriteBuf::new();
+        connector
+            .step(&frame, &mut output)
+            .expect("CapabilitiesExchange accepts DemandActive");
+        let decoded = ironrdp_pdu::decode::<X224<McsMessage<'_>>>(output.filled())
+            .expect("decode ConfirmActive X224");
+        let McsMessage::SendDataRequest(request) = decoded.0 else {
+            panic!("expected MCS SendDataRequest with ConfirmActive");
+        };
+        let header = ironrdp_pdu::decode::<ShareControlHeader>(request.user_data.as_ref())
+            .expect("decode ShareControlHeader");
+        let ShareControlPdu::ClientConfirmActive(confirm) = header.share_control_pdu else {
+            panic!("expected ClientConfirmActive");
+        };
+        confirm.pdu.capability_sets
+    }
+
+    #[test]
+    fn capabilities_announce_surface_and_codecs_only_with_configured_codecs() {
+        use ironrdp_pdu::rdp::capability_sets::{client_codecs_capabilities, CapabilitySet};
+
+        let omitted = |caps: &[CapabilitySet]| {
+            assert!(
+                !caps
+                    .iter()
+                    .any(|c| matches!(c, CapabilitySet::SurfaceCommands(_))),
+                "SurfaceCommands must be omitted without codecs"
+            );
+            assert!(
+                !caps
+                    .iter()
+                    .any(|c| matches!(c, CapabilitySet::BitmapCodecs(_))),
+                "BitmapCodecs must be omitted without codecs"
+            );
+            assert!(
+                !caps
+                    .iter()
+                    .any(|c| matches!(c, CapabilitySet::FrameAcknowledge(_))),
+                "FrameAcknowledge must be omitted without codecs"
+            );
+        };
+
+        omitted(&confirm_active_capabilities(None));
+        omitted(&confirm_active_capabilities(Some(
+            ironrdp_connector::BitmapConfig {
+                lossy_compression: false,
+                color_depth: 32,
+                codecs: ironrdp_pdu::rdp::capability_sets::BitmapCodecs(Vec::new()),
+            },
+        )));
+
+        let codecs = client_codecs_capabilities(&[]).expect("default codecs");
+        assert!(!codecs.0.is_empty());
+        let caps = confirm_active_capabilities(Some(ironrdp_connector::BitmapConfig {
+            lossy_compression: false,
+            color_depth: 32,
+            codecs,
+        }));
+        assert!(caps
+            .iter()
+            .any(|c| matches!(c, CapabilitySet::SurfaceCommands(_))));
+        assert!(caps
+            .iter()
+            .any(|c| matches!(c, CapabilitySet::BitmapCodecs(_))));
+        assert!(caps
+            .iter()
+            .any(|c| matches!(c, CapabilitySet::FrameAcknowledge(_))));
+    }
+
+    #[test]
+    fn handover_requires_nla_and_is_limited_to_two_legs() {
+        use ironrdp_pdu_new::rdp::server_redirection::ServerRedirectionFlags;
+
+        let mut connection = RdpConnection::new(test_profile());
+        let pdu = redirect::gnome_like(redirect::cert_der());
+
+        let error = connection
+            .follow_handover(pdu.clone())
+            .expect_err("redirect without NLA must be refused");
+        assert!(error.contains("без NLA"), "{error}");
+
+        connection.nla_active = true;
+        connection.handover_count = redirect::MAX_HANDOVERS;
+        assert_eq!(redirect::MAX_HANDOVERS, 2);
+        let error = connection
+            .follow_handover(pdu.clone())
+            .expect_err("third handover must be refused");
+        assert!(error.contains("не более двух"), "{error}");
+
+        connection.handover_count = 0;
+        connection.peer_addr = Some("127.0.0.1:1".parse().unwrap());
+        let mut foreign = pdu;
+        foreign.flags |= ServerRedirectionFlags::TARGET_NET_ADDRESS;
+        foreign.target_net_address = Some("other.example".to_string());
+        let error = connection
+            .follow_handover(foreign)
+            .expect_err("redirection to another target must be refused");
+        assert!(error.contains("перенаправление отклонено"), "{error}");
+        assert!(!error.contains("other.example"), "{error}");
     }
 }

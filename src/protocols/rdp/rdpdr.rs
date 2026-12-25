@@ -3,19 +3,22 @@
 //! Канал RDPDR отдаёт Windows только при наличии RDPSND, поэтому оба канала
 //! подключаются вместе (см. `rdp.rs`). Здесь реализована минимальная
 //! серверная часть без libssh2/FreeRDP: один виртуальный диск с домашним
-//! каталогом пользователя и один виртуальный PostScript-принтер, задания
-//! которого сохраняются в `~/.local/share/remotix/prints`.
+//! каталогом пользователя и один виртуальный PostScript-принтер. Готовое
+//! задание отправляется в локальный CUPS (`lp`/`lpr`), а если CUPS недоступен
+//! или отправка не удалась — сохраняется в `~/.local/share/remotix/prints`.
 //!
 //! Безопасность: все пути от сервера считаются относительными корня домашнего
 //! каталога. `..`, абсолютные пути, буквы дисков и переходы через символические
 //! ссылки за пределы корня отклоняются. Принтер принимает только
-//! последовательность Create/Write/Close и ограничивает размер задания.
+//! последовательность Create/Write/Close и ограничивает размер задания; печать
+//! запускается без shell, с проверкой имени очереди и ограниченным ожиданием.
 
 use std::collections::HashMap;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ironrdp_core::impl_as_any;
 use ironrdp_pdu::PduResult;
@@ -56,6 +59,10 @@ pub(crate) const PRINTER_NAME: &str = "Remotix Printer";
 const MAX_IO_SIZE: usize = 16 * 1024 * 1024;
 /// Предельный размер одного задания печати.
 const MAX_PRINT_JOB: u64 = 128 * 1024 * 1024;
+/// Сколько ждём постановку задания в локальную очередь CUPS.
+const PRINT_SUBMIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Сколько байт stderr команды печати сохраняем для журнала ошибки.
+const PRINT_STDERR_LIMIT: u64 = 1024;
 /// FILETIME эпохи Unix (100-нс интервалы между 1601-01-01 и 1970-01-01).
 const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
 
@@ -79,19 +86,82 @@ struct PrintJob {
 }
 
 /// RDPDR-backend с домашним каталогом и виртуальным PostScript-принтером.
+///
+/// Готовое задание печати отправляется локальному CUPS через `lp` или `lpr`
+/// (без shell, с ограниченным временем ожидания). После успешной отправки
+/// файл spool удаляется; при ошибке или отсутствии CUPS файл сохраняется в
+/// `~/.local/share/remotix/prints` для ручной печати.
 #[derive(Debug)]
 pub(crate) struct FileRedirectionBackend {
     root: PathBuf,
     canonical_root: PathBuf,
     spool: PathBuf,
+    printer: Option<LocalPrinter>,
     next_file_id: u32,
     drives: HashMap<u32, DriveHandle>,
     prints: HashMap<u32, PrintJob>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrintTool {
+    Lp,
+    Lpr,
+}
+
+impl PrintTool {
+    fn name(self) -> &'static str {
+        match self {
+            PrintTool::Lp => "lp",
+            PrintTool::Lpr => "lpr",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LocalPrinter {
+    program: PathBuf,
+    tool: PrintTool,
+    destination: Option<String>,
+    timeout: Duration,
+}
+
+impl LocalPrinter {
+    fn command(&self, job_path: &Path) -> Command {
+        let mut command = Command::new(&self.program);
+        if let Some(destination) = self.destination.as_deref() {
+            match self.tool {
+                PrintTool::Lp => {
+                    command.arg("-d").arg(destination);
+                }
+                PrintTool::Lpr => {
+                    command.arg("-P").arg(destination);
+                }
+            }
+        }
+        command.arg(job_path);
+        command
+    }
+
+    fn label(&self) -> String {
+        match self.destination.as_deref() {
+            Some(destination) => format!("{} ({destination})", self.tool.name()),
+            None => format!("{} (принтер по умолчанию)", self.tool.name()),
+        }
+    }
+}
+
 impl FileRedirectionBackend {
     /// Создаёт backend. `root` должен существовать; каталог печати создаётся.
     pub(crate) fn new(root: PathBuf, spool: PathBuf) -> io::Result<Self> {
+        let printer = discover_local_printer();
+        Self::new_with_printer(root, spool, printer)
+    }
+
+    fn new_with_printer(
+        root: PathBuf,
+        spool: PathBuf,
+        printer: Option<LocalPrinter>,
+    ) -> io::Result<Self> {
         let canonical_root = fs::canonicalize(&root)?;
         if !canonical_root.is_dir() {
             return Err(io::Error::new(
@@ -109,6 +179,7 @@ impl FileRedirectionBackend {
             root,
             canonical_root,
             spool,
+            printer,
             next_file_id: 0,
             drives: HashMap::new(),
             prints: HashMap::new(),
@@ -851,11 +922,41 @@ impl FileRedirectionBackend {
                         NtStatus::SUCCESS
                     }
                 } else {
-                    logging::rdp_info(&format!(
-                        "RDPDR: задание печати сохранено в {}",
-                        path.display()
-                    ));
-                    NtStatus::SUCCESS
+                    match self.printer.as_ref() {
+                        None => {
+                            logging::rdp_warn(&format!(
+                                "RDPDR: локальный CUPS (lp/lpr) не найден; задание печати \
+                                 сохранено в {}",
+                                path.display()
+                            ));
+                            NtStatus::SUCCESS
+                        }
+                        Some(printer) => match submit_print_job(printer, &path) {
+                            Ok(()) => {
+                                if let Err(error) = fs::remove_file(&path) {
+                                    logging::rdp_warn(&format!(
+                                        "RDPDR: задание напечатано, но не удалось удалить \
+                                         временный файл {}: {error}",
+                                        path.display()
+                                    ));
+                                }
+                                logging::rdp_info(&format!(
+                                    "RDPDR: задание печати отправлено на локальный принтер {}",
+                                    printer.label()
+                                ));
+                                NtStatus::SUCCESS
+                            }
+                            Err(error) => {
+                                logging::rdp_warn(&format!(
+                                    "RDPDR: не удалось отправить задание на локальный принтер \
+                                     {}: {error}; файл сохранён в {}",
+                                    printer.label(),
+                                    path.display()
+                                ));
+                                NtStatus::UNSUCCESSFUL
+                            }
+                        },
+                    }
                 }
             }
         };
@@ -1151,6 +1252,171 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     matches(&pattern, &name, 0, 0, &mut memo)
 }
 
+fn valid_print_destination(destination: &str) -> bool {
+    !destination.is_empty()
+        && destination.len() <= 128
+        && !destination.starts_with('-')
+        && !destination
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+}
+
+fn discover_local_printer() -> Option<LocalPrinter> {
+    let destination = match std::env::var("REMOTIX_PRINTER") {
+        Ok(raw) => {
+            let destination = raw.trim();
+            if destination.is_empty() {
+                None
+            } else if valid_print_destination(destination) {
+                Some(destination.to_string())
+            } else {
+                logging::rdp_warn(
+                    "RDPDR: REMOTIX_PRINTER содержит недопустимое имя очереди; \
+                     используется принтер CUPS по умолчанию",
+                );
+                None
+            }
+        }
+        Err(_) => None,
+    };
+    for (program, tool) in [("lp", PrintTool::Lp), ("lpr", PrintTool::Lpr)] {
+        if let Some(program) = find_in_path(program) {
+            return Some(LocalPrinter {
+                program,
+                tool,
+                destination,
+                timeout: PRINT_SUBMIT_TIMEOUT,
+            });
+        }
+    }
+    None
+}
+
+fn find_in_path(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .map(|directory| directory.join(program))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn submit_print_job(printer: &LocalPrinter, job_path: &Path) -> Result<(), String> {
+    let (stderr_stdio, stderr_path) = stderr_capture(job_path);
+    let mut command = printer.command(job_path);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr_stdio);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(path) = stderr_path {
+                let _ = fs::remove_file(path);
+            }
+            return Err(format!(
+                "не удалось запустить {}: {error}",
+                printer.tool.name()
+            ));
+        }
+    };
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if started.elapsed() >= printer.timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!(
+                        "{} не завершился за {} мс",
+                        printer.tool.name(),
+                        printer.timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!(
+                    "ошибка ожидания завершения {}: {error}",
+                    printer.tool.name()
+                ));
+            }
+        }
+    };
+    let stderr = stderr_path.as_deref().and_then(read_stderr_summary);
+    if let Some(path) = stderr_path {
+        let _ = fs::remove_file(path);
+    }
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => {
+            let reason = match status.code() {
+                Some(code) => format!("код {code}"),
+                None => "завершение по сигналу".to_string(),
+            };
+            match stderr {
+                Some(detail) => Err(format!(
+                    "{} завершился ({reason}): {detail}",
+                    printer.tool.name()
+                )),
+                None => Err(format!("{} завершился ({reason})", printer.tool.name())),
+            }
+        }
+        Err(error) => match stderr {
+            Some(detail) => Err(format!("{error}: {detail}")),
+            None => Err(error),
+        },
+    }
+}
+
+fn stderr_capture(job_path: &Path) -> (Stdio, Option<PathBuf>) {
+    let Some(file_name) = job_path.file_name() else {
+        return (Stdio::null(), None);
+    };
+    let mut stderr_name = file_name.to_os_string();
+    stderr_name.push(".stderr");
+    let path = job_path.with_file_name(stderr_name);
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    match options.open(&path) {
+        Ok(file) => (Stdio::from(file), Some(path)),
+        Err(_) => (Stdio::null(), None),
+    }
+}
+
+fn read_stderr_summary(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?.take(PRINT_STDERR_LIMIT);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.chars().take(300).collect())
+    }
+}
+
 fn print_job_name(raw: &str, file_id: u32) -> String {
     let normalized = raw.replace('\\', "/");
     let base = normalized.rsplit('/').next().unwrap_or("print-job");
@@ -1175,7 +1441,7 @@ fn print_job_name(raw: &str, file_id: u32) -> String {
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
 
     use super::*;
 
@@ -1426,10 +1692,11 @@ mod tests {
     }
 
     #[test]
-    fn printer_create_write_close_saves_postscript() {
+    fn printer_without_cups_retains_postscript_in_spool() {
         let root = temp_dir("printer");
         let spool = root.join("spool");
-        let mut backend = FileRedirectionBackend::new(root.clone(), spool.clone()).unwrap();
+        let mut backend =
+            FileRedirectionBackend::new_with_printer(root.clone(), spool.clone(), None).unwrap();
         let create = PrinterIoRequest::Create(printer_create_request("report.doc"));
         let messages = backend.handle_printer_io_request(create).unwrap();
         let (status, body) = completion(&messages[0]);
@@ -1476,7 +1743,8 @@ mod tests {
     fn printer_job_size_is_bounded() {
         let root = temp_dir("printer-limit");
         let spool = root.join("spool");
-        let mut backend = FileRedirectionBackend::new(root.clone(), spool.clone()).unwrap();
+        let mut backend =
+            FileRedirectionBackend::new_with_printer(root.clone(), spool.clone(), None).unwrap();
         let create = PrinterIoRequest::Create(printer_create_request("huge.doc"));
         let messages = backend.handle_printer_io_request(create).unwrap();
         let (status, body) = completion(&messages[0]);
@@ -1509,6 +1777,204 @@ mod tests {
                 .unwrap()[0],
         );
         assert_eq!(status, NtStatus::UNSUCCESSFUL);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn submit_postscript(
+        backend: &mut FileRedirectionBackend,
+        name: &str,
+        document: &[u8],
+    ) -> NtStatus {
+        let create = PrinterIoRequest::Create(printer_create_request(name));
+        let messages = backend.handle_printer_io_request(create).unwrap();
+        let (status, body) = completion(&messages[0]);
+        assert_eq!(status, NtStatus::SUCCESS);
+        let file_id = u32_at(&body, 0);
+        let write = DeviceWriteRequest {
+            device_io_request: DeviceIoRequest {
+                device_id: PRINTER_DEVICE_ID,
+                ..io_request(file_id, 20)
+            },
+            offset: 0,
+            write_data: document.to_vec(),
+        };
+        let (status, _) = completion(
+            &backend
+                .handle_printer_io_request(PrinterIoRequest::Write(write))
+                .unwrap()[0],
+        );
+        assert_eq!(status, NtStatus::SUCCESS);
+        let close = DeviceCloseRequest {
+            device_io_request: DeviceIoRequest {
+                device_id: PRINTER_DEVICE_ID,
+                ..io_request(file_id, 21)
+            },
+        };
+        let (status, _) = completion(
+            &backend
+                .handle_printer_io_request(PrinterIoRequest::Close(close))
+                .unwrap()[0],
+        );
+        status
+    }
+
+    fn spool_files(spool: &Path) -> Vec<PathBuf> {
+        fs::read_dir(spool)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    }
+
+    #[test]
+    fn print_command_builds_safe_argv() {
+        let lp = LocalPrinter {
+            program: PathBuf::from("lp"),
+            tool: PrintTool::Lp,
+            destination: Some("Office_Queue".to_string()),
+            timeout: PRINT_SUBMIT_TIMEOUT,
+        };
+        let args: Vec<String> = lp
+            .command(Path::new("/tmp/job.ps"))
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["-d", "Office_Queue", "/tmp/job.ps"]);
+
+        let lpr = LocalPrinter {
+            program: PathBuf::from("lpr"),
+            tool: PrintTool::Lpr,
+            destination: Some("Office_Queue".to_string()),
+            timeout: PRINT_SUBMIT_TIMEOUT,
+        };
+        let args: Vec<String> = lpr
+            .command(Path::new("/tmp/job.ps"))
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["-P", "Office_Queue", "/tmp/job.ps"]);
+
+        assert!(valid_print_destination("Office_Queue"));
+        assert!(valid_print_destination("printer@cups.local"));
+        assert!(!valid_print_destination(""));
+        assert!(!valid_print_destination("-d"));
+        assert!(!valid_print_destination("bad queue"));
+        assert!(!valid_print_destination("queue\nname"));
+    }
+
+    #[cfg(unix)]
+    fn shell_quote(path: &Path) -> String {
+        format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+    }
+
+    #[cfg(unix)]
+    fn fake_printer_script(directory: &Path, name: &str, body: &str) -> PathBuf {
+        let path = directory.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn printer_submits_job_to_fake_lp_and_cleans_spool() {
+        let root = temp_dir("printer-lp");
+        let spool = root.join("spool");
+        let args_log = root.join("lp-args.txt");
+        let body_log = root.join("lp-body.ps");
+        let script_body = format!(
+            "printf '%s\\n' \"$@\" > {}\nfor last; do :; done\ncat \"$last\" > {}\n",
+            shell_quote(&args_log),
+            shell_quote(&body_log)
+        );
+        let script = fake_printer_script(&root, "fake-lp", &script_body);
+        let printer = LocalPrinter {
+            program: script,
+            tool: PrintTool::Lp,
+            destination: Some("REMOTE_QUEUE".to_string()),
+            timeout: Duration::from_secs(2),
+        };
+        let mut backend =
+            FileRedirectionBackend::new_with_printer(root.clone(), spool.clone(), Some(printer))
+                .unwrap();
+        let document = b"%!PS-Adobe-3.0\n%%Pages: 1\n";
+        let status = submit_postscript(&mut backend, "report.doc", document);
+        assert_eq!(status, NtStatus::SUCCESS);
+
+        let args: Vec<String> = fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(args.len(), 3, "{args:?}");
+        assert_eq!(args[0], "-d");
+        assert_eq!(args[1], "REMOTE_QUEUE");
+        assert!(args[2].ends_with(".ps"), "{args:?}");
+        assert_eq!(fs::read(&body_log).unwrap(), document);
+        assert!(spool_files(&spool).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn printer_submission_failure_keeps_job_and_reports_stderr() {
+        let root = temp_dir("printer-lp-fail");
+        let spool = root.join("spool");
+        let script = fake_printer_script(
+            &root,
+            "fake-lp-fail",
+            "echo 'lp: Error - no default destination available.' >&2\nexit 7\n",
+        );
+        let printer = LocalPrinter {
+            program: script,
+            tool: PrintTool::Lp,
+            destination: None,
+            timeout: Duration::from_secs(2),
+        };
+        let mut backend =
+            FileRedirectionBackend::new_with_printer(root.clone(), spool.clone(), Some(printer))
+                .unwrap();
+        let document = b"%!PS-Adobe-3.0\nshowpage\n";
+        let status = submit_postscript(&mut backend, "report.ps", document);
+        assert_eq!(status, NtStatus::UNSUCCESSFUL);
+
+        let files = spool_files(&spool);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].to_string_lossy().ends_with(".ps"));
+        assert_eq!(fs::read(&files[0]).unwrap(), document);
+
+        let error = submit_print_job(backend.printer.as_ref().unwrap(), &files[0]).unwrap_err();
+        assert!(error.contains("код 7"), "{error}");
+        assert!(error.contains("no default destination"), "{error}");
+        assert_eq!(spool_files(&spool), [files[0].clone()]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn printer_submission_timeout_is_bounded_and_keeps_job() {
+        let root = temp_dir("printer-lp-timeout");
+        let spool = root.join("spool");
+        let script = fake_printer_script(&root, "fake-lp-slow", "exec sleep 10\n");
+        let printer = LocalPrinter {
+            program: script,
+            tool: PrintTool::Lp,
+            destination: None,
+            timeout: Duration::from_millis(150),
+        };
+        let mut backend =
+            FileRedirectionBackend::new_with_printer(root.clone(), spool.clone(), Some(printer))
+                .unwrap();
+        let document = b"%!PS-Adobe-3.0\ntimeout\n";
+        let started = Instant::now();
+        let status = submit_postscript(&mut backend, "slow.ps", document);
+        assert_eq!(status, NtStatus::UNSUCCESSFUL);
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let files = spool_files(&spool);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(fs::read(&files[0]).unwrap(), document);
         let _ = fs::remove_dir_all(root);
     }
 }

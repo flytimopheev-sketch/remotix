@@ -315,7 +315,7 @@ fn create_client_confirm_active(
         ClientConfirmActive, CmdFlags, DemandActive, FrameAcknowledge, GLYPH_CACHE_NUM, General, GeneralExtraFlags,
         GlyphCache, GlyphSupportLevel, Input, InputFlags, LargePointer, LargePointerSupportFlags, MultifragmentUpdate,
         OffscreenBitmapCache, Order, OrderFlags, OrderSupportExFlags, Pointer, SERVER_CHANNEL_ID, Sound, SoundFlags,
-        SupportLevel, SurfaceCommands, VirtualChannel, VirtualChannelFlags, client_codecs_capabilities,
+        SupportLevel, SurfaceCommands, VirtualChannel, VirtualChannelFlags,
     };
 
     server_capability_sets.retain(|capability_set| matches!(capability_set, CapabilitySet::MultiFragmentUpdate(_)));
@@ -325,6 +325,18 @@ fn create_client_confirm_active(
         .as_ref()
         .map(|bitmap| bitmap.lossy_compression)
         .unwrap_or(false);
+    let bitmap_codecs = config
+        .bitmap
+        .as_ref()
+        .map(|bitmap| bitmap.codecs.clone());
+    // Surface Commands, Bitmap Codecs и Frame Acknowledge имеют смысл только
+    // вместе с конкретными кодеками. С пустым списком кодеков серверы
+    // (в частности, на базе FreeRDP/GNOME Remote Desktop) могут перейти на
+    // surface/EGFX-путь без согласованного кодека. Без кодеков оставляем
+    // базовые bitmap-обновления.
+    let enable_surface_commands = bitmap_codecs
+        .as_ref()
+        .is_some_and(|codecs| !codecs.0.is_empty());
 
     let drawing_flags = if lossy_bitmap_compression {
         BitmapDrawingFlags::ALLOW_SKIP_ALPHA
@@ -411,20 +423,22 @@ fn create_client_confirm_active(
             // in Windows 2019 and older
             flags: LargePointerSupportFlags::UP_TO_96X96_PIXELS | LargePointerSupportFlags::UP_TO_384X384_PIXELS,
         }),
-        CapabilitySet::SurfaceCommands(SurfaceCommands {
-            flags: CmdFlags::SET_SURFACE_BITS | CmdFlags::STREAM_SURFACE_BITS | CmdFlags::FRAME_MARKER,
-        }),
-        CapabilitySet::BitmapCodecs(match config.bitmap.as_ref().map(|b| b.codecs.clone()) {
-            Some(codecs) => codecs,
-            None => client_codecs_capabilities(&[]).expect("can't panic for &[]"),
-        }),
-        CapabilitySet::FrameAcknowledge(FrameAcknowledge {
-            // FIXME(#447): Revert this to 2 per FreeRDP.
-            // This is a temporary hack to fix a resize bug, see:
-            // https://github.com/Devolutions/IronRDP/issues/447
-            max_unacknowledged_frame_count: 20,
-        }),
     ]);
+
+    if enable_surface_commands {
+        server_capability_sets.extend_from_slice(&[
+            CapabilitySet::SurfaceCommands(SurfaceCommands {
+                flags: CmdFlags::SET_SURFACE_BITS | CmdFlags::STREAM_SURFACE_BITS | CmdFlags::FRAME_MARKER,
+            }),
+            CapabilitySet::BitmapCodecs(bitmap_codecs.expect("checked by enable_surface_commands")),
+            CapabilitySet::FrameAcknowledge(FrameAcknowledge {
+                // FIXME(#447): Revert this to 2 per FreeRDP.
+                // This is a temporary hack to fix a resize bug, see:
+                // https://github.com/Devolutions/IronRDP/issues/447
+                max_unacknowledged_frame_count: 20,
+            }),
+        ]);
+    }
 
     if !server_capability_sets
         .iter()
